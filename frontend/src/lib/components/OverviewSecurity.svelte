@@ -99,8 +99,10 @@
 			<button disabled={busy} onclick={() => reviewed = null}>Cancel</button>
 		</div>
 	{:else if affected.length}
-		<p class="font-medium text-state-unhealthy">Running without authentication</p>
-		<p class="break-words">{affected.map(s => s.label).join(', ')}</p>
+		<details>
+			<summary class="cursor-pointer font-medium text-state-unhealthy">Running without authentication <span class="tabular-nums">({affected.length})</span></summary>
+			<p class="mt-1 break-words">{affected.map(s => s.label).join(', ')}</p>
+		</details>
 		<button class="mt-2" onclick={review}>Require a token</button>
 	{:else if unknown}
 		<p>Current server protection unavailable.</p>

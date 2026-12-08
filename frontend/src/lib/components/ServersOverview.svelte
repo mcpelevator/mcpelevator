@@ -64,85 +64,95 @@
 	id={overviewId}
 	aria-label="Servers overview"
 	role="region"
-	class={['overview items-start gap-3 xl:grid xl:grid-cols-3', expanded || !servers.length ? 'grid' : 'hidden']}
+	class={['overview gap-3 xl:grid xl:grid-cols-3', expanded || !servers.length ? 'grid' : 'hidden']}
 >
 	<section aria-labelledby="overview-states">
 		<h2 id="overview-states">Servers by state</h2>
-		{#if servers.length}
-			<div aria-hidden="true" class="my-3 flex h-2 overflow-hidden rounded-full">
+		<div class="body">
+			{#if servers.length}
+				<div aria-hidden="true" class="my-3 flex h-2 overflow-hidden rounded-full">
+					{#each groups as group (group.state)}
+						<span style:background={group.color} style:flex-grow={group.rows.length}></span>
+					{/each}
+				</div>
 				{#each groups as group (group.state)}
-					<span style:background={group.color} style:flex-grow={group.rows.length}></span>
+					<details>
+						<summary class="cursor-pointer rounded py-0.5">
+							<span aria-hidden="true" class="mr-1.5 inline-block size-2 rounded-sm" style:background={group.color}></span>{labels[group.state]}
+							<strong class="float-right tabular-nums">{group.rows.length}</strong>
+						</summary>
+						<ul class="space-y-1 py-1 pl-4">
+							{#each group.rows as row (row.id)}
+								<li><a href={'/server/' + encodeURIComponent(row.id)} class="break-words text-accent underline">{row.name}</a></li>
+							{/each}
+						</ul>
+					</details>
 				{/each}
-			</div>
-			{#each groups as group (group.state)}
-				<details>
-					<summary class="cursor-pointer rounded py-0.5">
-						<span aria-hidden="true" class="mr-1.5 inline-block size-2 rounded-sm" style:background={group.color}></span>{labels[group.state]}
-						<strong class="float-right tabular-nums">{group.rows.length}</strong>
-					</summary>
-					<ul class="max-h-36 space-y-1 overflow-auto py-1 pl-4">
-						{#each group.rows as row (row.id)}
-							<li><a href={'/server/' + encodeURIComponent(row.id)} class="break-words text-accent underline">{row.name}</a></li>
-						{/each}
-					</ul>
-				</details>
-			{/each}
-		{:else}
-			<p>No servers yet.</p>
-		{/if}
+			{:else}
+				<p>No servers yet.</p>
+			{/if}
+		</div>
 	</section>
 
 	<section aria-labelledby="overview-calls">
 		<h2 id="overview-calls">Tool calls over 24h</h2>
-		{#if usage === undefined}
-			<p>Loading usage…</p>
-		{:else if !usage?.series}
-			<p>Usage unavailable.</p>
-		{:else}
-			<p class="mt-1 font-semibold text-ink">{usage.tool_calls} {usage.tool_calls === 1 ? 'call' : 'calls'}</p>
-			{#if hours.length}
-				<div class="mt-3 border-b border-line-strong">
-					<UsageChart series={usage.series} bucketSeconds={usage.bucket_seconds} timeZone="UTC" callsOnly {onsetBuckets} axis={false} height="h-16" />
-				</div>
-				<div class="flex justify-between pt-1 text-xs"><span>{utcTime(hours[0].bucket)} UTC</span><span>{utcTime(hours[hours.length - 1].bucket)} UTC</span></div>
-			{/if}
-			{#if !usage.unhealthy_onsets}
-				<p class="mt-2">Health history unavailable.</p>
-			{:else if !usage.unhealthy_onsets.length}
-				<p class="mt-2">No recorded unhealthy onsets.</p>
+		<div class="body">
+			{#if usage === undefined}
+				<p>Loading usage…</p>
+			{:else if !usage?.series}
+				<p>Usage unavailable.</p>
 			{:else}
-				<p class="mt-2 text-state-unhealthy">┆ Unhealthy onset</p>
-			{/if}
-			{#if hours.length}
-				<details class="mt-2">
-					<summary class="cursor-pointer text-accent">Hourly details</summary>
-					<div class="mt-2 max-h-48 overflow-auto">
-						<table class="w-full text-left text-xs">
-							<caption class="sr-only">Hourly tool calls and recorded unhealthy transitions in UTC</caption>
-							<thead><tr><th>Hour (UTC)</th><th>Calls</th><th>Unhealthy onsets</th></tr></thead>
-							<tbody>
-								{#each hours as hour (hour.bucket)}
-									<tr>
-										<td>{utcTime(hour.bucket)}</td><td>{hour.calls}</td>
-										<td>{#if hour.onset}{hour.onset.count} · first at {utcTime(hour.onset.first_at, true)}{:else if usage.unhealthy_onsets}0{:else}—{/if}</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
+				<p class="mt-1 font-semibold text-ink">{usage.tool_calls} {usage.tool_calls === 1 ? 'call' : 'calls'}</p>
+				{#if hours.length}
+					<div class="mt-3 border-b border-line-strong">
+						<UsageChart series={usage.series} bucketSeconds={usage.bucket_seconds} timeZone="UTC" callsOnly {onsetBuckets} axis={false} height="h-16" />
 					</div>
-				</details>
+					<div class="flex justify-between pt-1 text-xs"><span>{utcTime(hours[0].bucket)} UTC</span><span>{utcTime(hours[hours.length - 1].bucket)} UTC</span></div>
+				{/if}
+				{#if !usage.unhealthy_onsets}
+					<p class="mt-2">Health history unavailable.</p>
+				{:else if !usage.unhealthy_onsets.length}
+					<p class="mt-2">No recorded unhealthy onsets.</p>
+				{:else}
+					<p class="mt-2 text-state-unhealthy">┆ Unhealthy onset</p>
+				{/if}
+				{#if hours.length}
+					<details class="mt-2">
+						<summary class="cursor-pointer text-accent">Hourly details</summary>
+						<div class="mt-2">
+							<table class="w-full text-left text-xs">
+								<caption class="sr-only">Hourly tool calls and recorded unhealthy transitions in UTC</caption>
+								<thead><tr><th>Hour (UTC)</th><th>Calls</th><th>Unhealthy onsets</th></tr></thead>
+								<tbody>
+									{#each hours as hour (hour.bucket)}
+										<tr>
+											<td>{utcTime(hour.bucket)}</td><td>{hour.calls}</td>
+											<td>{#if hour.onset}{hour.onset.count} · first at {utcTime(hour.onset.first_at, true)}{:else if usage.unhealthy_onsets}0{:else}—{/if}</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					</details>
+				{/if}
 			{/if}
-		{/if}
+		</div>
 	</section>
 
 	<section aria-labelledby="overview-security">
 		<h2 id="overview-security">Security posture</h2>
-		<OverviewSecurity {servers} {onupdated} />
+		<div class="body">
+			<OverviewSecurity {servers} {onupdated} />
+		</div>
 	</section>
 </div>
 
 <style>
+	/* Fixed height so the three cards always match; expanded content scrolls inside. */
 	.overview section {
+		display: flex;
+		flex-direction: column;
+		height: 18rem;
 		min-width: 0;
 		padding: 1rem;
 		border: 1px solid var(--color-line);
@@ -151,5 +161,6 @@
 		font-size: 0.8125rem;
 		color: var(--color-ink-muted);
 	}
-	h2 { font-size: 0.9375rem; font-weight: 650; color: var(--color-ink); }
+	.body { flex: 1; min-height: 0; overflow-y: auto; }
+	h2 { flex-shrink: 0; font-size: 0.9375rem; font-weight: 650; color: var(--color-ink); }
 </style>
