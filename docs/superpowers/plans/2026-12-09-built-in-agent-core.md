@@ -580,7 +580,7 @@ Put the shared fixtures (`admin_client`, `member_client` with enforcement on and
     - `import_servers`: any entry with a `command` key (an `mcpServers` paste), or any `mcpelevator.servers` entry whose `runner` is local.
     - `import_server_definition`, `commit_blueprint`, `install_from_catalog`, `install_from_repository`: always `True`, since the created runner can't be read from the arguments.
     - Every other tool: `False`.
-  - `AGENT_SETTINGS = frozenset({"agent_enabled", "agent_model_catalog_url", "agent_max_concurrent_runs", "agent_run_retention_days", "agent_approval_timeout_s"})` and `AGENT_USER_FIELDS = frozenset({"agent"})`.
+  - `AGENT_SETTINGS = frozenset({"agent", "agent_model_catalog_url", "agent_max_concurrent_runs", "agent_run_retention_days", "agent_approval_timeout_s"})` and `AGENT_USER_FIELDS = frozenset({"agent"})`.
   - `def touches_agent_config(tool: str, args: dict) -> bool`. The spec's "the agent's own configuration is never editable by its runs". Returns `True` for `update_settings` whose `changes` name any key in `AGENT_SETTINGS`, and for `create_user`/`update_user` whose arguments name a key in `AGENT_USER_FIELDS` (if the control MCP ever exposes it). The browser's `PATCH /api/settings` and `/api/users` keep every field; only an agent run's tool call is refused.
   - `def touches_hosted_tool_fields(tool: str, args: dict, source_health_tool: str | None = None) -> bool`. Returns `True` when the call would set or copy a field in `HOSTED_TOOL_FIELDS`:
     - `create_server`: a non-null value for one of them in `args["spec"]`.
@@ -604,8 +604,9 @@ def test_every_control_mcp_tool_is_classified_with_its_annotation_tier(client):
         assert tools.TOOLS[t["name"]].tier == want, t["name"]
 
 def test_every_agent_setting_is_guarded():
-    assert {f for f in SettingsUpdate.model_fields if f.startswith("agent_")} == tools.AGENT_SETTINGS
-    assert tools.touches_agent_config("update_settings", {"changes": {"agent_enabled": False}})
+    # the global switch is the unprefixed `agent` field (Task 2); `agent_enabled` is only its accessor
+    assert {f for f in SettingsUpdate.model_fields if f == "agent" or f.startswith("agent_")} == tools.AGENT_SETTINGS
+    assert tools.touches_agent_config("update_settings", {"changes": {"agent": False}})
     assert not tools.touches_agent_config("update_settings", {"changes": {"idle_timeout_s": 60}})
 
 def test_every_server_field_is_safe_or_host_code_or_hosted_tool():
@@ -971,6 +972,7 @@ def test_hidden_passthrough_is_untouched():
   - `def mask_result(tool: str, content: Any, call_args: dict) -> Any`:
     - For `get_server_logs`, `run_server_diagnostics` and `server_health`: each line goes through `sealed.hide_values` with the target server's secret values, then `debug.scrub`. The secret values are read with `runners.build_spec(server).env[k]` for `k in sealed.secret_keys(server.env)`; `build_spec` stays the decrypt site.
     - For every tool, by shape rather than by name: walk the result, and in every mapping that has an `env` mapping beside any of `id`, `runner` or `command` (a server detail, as `get_server`, `wait_for_server`, `list_servers` and every server write's response return it; a `registry.portable.PortableServer` entry in an `export_servers` document, which deliberately has no `id`; an `mcpServers` entry), each `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept. A name list would miss `wait_for_server` and every write that echoes the detail. Masking a mapping that only looks like a server costs nothing; missing one leaks a value.
+    - Encoded payloads, by shape too: every value under a key ending in `_base64` (`export_server_mcpb`'s `content_base64`, a zipped manifest whose plain env values no walk or `debug.scrub` can see) is replaced by `WITHHELD`, and the mapping gains `"note": "withheld: this run masks server details from a remote model"`. The bundle stays downloadable from the UI.
     - Anything else passes through `debug.scrub` only.
   - `def apply_plain_values(tool: str, args: dict, exposure: Exposure) -> dict`. With `plain_values == "secret_only"`, for `create_server`/`update_server`, it sets the container's `secret_env` to every key in its `env`. Scripts and commands are unchanged. With `allow` it returns `args` unchanged.
   - `def plain_values_refusal(tool: str, args: dict, exposure: Exposure) -> str | None`. Under `secret_only`, every other `writes_launch_config` tool that can carry an env value and has no `secret_env` to set gets a refusal when its arguments carry one: `install_from_catalog`/`install_from_repository` with a non-empty `env`, `import_server_definition` with a non-empty definition `env`, and `import_servers` with any entry's `env` or `headers` non-empty, in both shapes `service.import_mcp_servers` accepts (a wrapped `{"mcpServers": {...}}` map or a bare map of servers) and in an `mcpelevator.servers` document's `servers` list. A remote entry carries its auth as `headers`, which the import stores as `env` with no `secret_env`. The text is `"this profile stores values only as secrets: use get_catalog_server or get_repository_draft, then create_server"`. Otherwise `None`. `clone_server` copies stored values the agent didn't write, and `commit_blueprint` is already refused (Task 10). `PLAIN_VALUE_RULES: dict[str, Literal["rewrite", "refuse", "none"]]` names the handling of every `writes_launch_config` tool, and a test fails when one is missing.
@@ -995,6 +997,11 @@ def test_masked_remote_masks_a_real_export(client, server_with_plain_env("NOTES"
     doc = mcp_call(client, "export_servers", {})  # PortableServer entries: env, no id
     out = json.dumps(dump(exposure.masking_processor(snapshot(masking="masked", locality="remote"), PROVIDER_REMOTE)(ctx(), [tool_return("export_servers", doc)])))
     assert "plainvalue" not in out and "NOTES" in out
+
+def test_masked_remote_withholds_an_encoded_bundle(client, local_server_with_plain_env("NOTES", "opaque-plain-0123")):
+    bundle = mcp_call(client, "export_server_mcpb", {"server_id": local_server_with_plain_env})
+    out = json.dumps(dump(exposure.masking_processor(snapshot(masking="masked", locality="remote"), PROVIDER_REMOTE)(ctx(), [tool_return("export_server_mcpb", bundle)])))
+    assert bundle["content_base64"] not in out and "withheld" in out and bundle["filename"] in out
 
 def test_masked_local_leaves_results(server_with_secret):
     out = exposure.masking_processor(snapshot(masking="masked", locality="local"), PROVIDER_LOCAL)(ctx(), msgs_with_env())
