@@ -43,7 +43,7 @@ runs without asking; anything outside it pauses for approval instead of failing.
   code. (The Local model's choices live in the external model registry, not the code.)
 - Native cloud-auth-only providers (AWS Bedrock with SigV4, Vertex AI with service accounts)
   in v1. They are reachable through OpenRouter or a LiteLLM proxy and can be a fourth wire
-  format later.
+  format later (pydantic-ai has models for both, behind extras we don't install yet).
 - New tools beyond the control MCP's. The agent's power grows when the control MCP's does.
 - Isolation. Like the rest of mcpelevator, this is authorization, not isolation.
 
@@ -58,14 +58,19 @@ runs without asking; anything outside it pauses for approval instead of failing.
 
 ## Constraints
 
-- Backend dependencies stay lean (lockfile-driven, `uv lock`). Provider adapters are written
-  on `httpx`, already a dependency. No agent framework.
+- Prefer maintained packages over hand-written code. This is the operator's decision:
+  outsource as much of the agent and the model registry as possible to dependency packages.
+  Dependencies stay lockfile-driven (`uv lock`), and a package that releases fast is pinned
+  exactly (`pydantic-ai-slim==<version>`; it releases near-daily), so every upgrade is a
+  reviewed PR.
 - SQLite is the source of truth. Agent configuration and runs are DB rows.
 - `principal.resolve` is the ONE place WHO is resolved; `policy` is the ONE place WHAT is
   allowed. The agent adds no parallel rule set for the control plane; its own extra limits
-  (tiers, allow/deny, confirmations) are enforced in one agent-side gate.
+  (tiers, allow/deny, confirmations) are enforced in one agent-side gate (pydantic-ai toolset
+  wrappers, see Agent profiles).
 - Secrets follow `sealed.py`: provider API keys are sealed, masked as `<hidden>`, `<hidden>`
-  sent back keeps them, and they are decrypted only in the provider client. Sealed server
+  sent back keeps them, and they are decrypted only where the run's pydantic-ai provider is
+  built. Sealed server
   values are decrypted only in `runners.build_spec` and in `sealed.open_for_execution`, which
   only the approval executor calls (see Approvals).
 - Debug mode logs pass through `debug.scrub`; never log a usable credential.
@@ -82,19 +87,32 @@ runs without asking; anything outside it pauses for approval instead of failing.
 
 ## Approaches considered
 
-1. **In-process agent in the control plane with our own small provider adapters (chosen).**
-   A `backend/app/agent/` package runs agent loops as asyncio tasks in the control-plane
-   process; runs and approvals are SQLite rows; tools are the control MCP's, called
-   in-process under the run's identity so the `/api` + `policy` path is reused; three wire
-   formats on `httpx`. No new dependencies; we own the adapters and their per-backend quirks.
-2. **Same, with pydantic-ai as the model layer.** More native providers out of the box and
-   built-in approval-deferred tools, but a large, fast-moving dependency in a deliberately
-   lean backend, and its message model would need converting to persist and resume runs.
-3. **A separate agent process speaking to `/api/mcp` over HTTP.** Fault isolation and exact
+1. **In-process agent in the control plane, built on pydantic-ai (chosen).** A
+   `backend/app/agent/` package runs pydantic-ai `Agent` runs as asyncio tasks in the
+   control-plane process; runs and approvals are SQLite rows; tools are the control MCP's,
+   reached in-process under the run's identity so the `/api` + `policy` path is reused.
+   pydantic-ai (`pydantic-ai-slim[openai,anthropic,mcp]`, pinned exactly) supplies the model
+   clients for the three wire formats, the tool-calling loop, the MCP client, streaming
+   events, usage limits and approval-deferred tool calls. Its message history serializes to
+   JSON, so a paused run persists and resumes after a restart. The cost is a large,
+   fast-moving dependency, held by the exact pin.
+2. **Same, with our own small provider adapters on `httpx`.** No new dependencies, but we
+   would write and maintain the adapters, the loop, streaming deltas, approvals and every
+   backend's quirks. Rejected by the operator's decision to outsource.
+3. **LiteLLM as the model layer.** Wide provider coverage, but heavy (33 new dependencies),
+   and its PyPI releases 1.82.7 and 1.82.8 were compromised on 2026-03-24
+   ([security update](https://docs.litellm.ai/blog/security-update-march-2026)). Rejected.
+4. **any-llm.** A provider layer only: no loop, MCP client or approvals, so we would still
+   write those. Rejected.
+5. **OpenAI Agents SDK.** A viable second choice (loop, MCP, approvals), but OpenAI-first:
+   other providers go through an extra adapter layer.
+6. **A separate agent process speaking to `/api/mcp` over HTTP.** Fault isolation and exact
    parity with external agents, but needs a new short-lived user-bound credential per run,
    IPC for streaming and approvals, and buys little because agent loops are I/O-bound.
 
-The operator chose 1, with a provider registry for breadth (below).
+The operator chose an in-process agent with a provider registry for breadth (below), and
+asked to outsource whatever a maintained package can do; for the agent, that package is
+pydantic-ai.
 
 ## Design
 
@@ -104,25 +122,38 @@ A **Provider** is a configured connection to an AI API: a name, a preset (or "cu
 base URL, a wire format, an auth style, a sealed API key (optional: local servers often need
 none), and optional extra headers (sealed per key like server headers).
 
-**Wire formats** (one adapter each, `backend/app/agent/providers/`):
+**Wire formats** map to pydantic-ai models. Each model is built with a pydantic-ai provider
+object carrying the base URL, the API key and an HTTP client that holds the auth style and
+extra headers (`backend/app/agent/providers.py` builds them; there are no adapters of our own):
 
-- `openai_chat` — OpenAI Chat Completions with `tools`/`tool_calls`, streaming. Covers vLLM,
-  NanoGPT, OpenCode Zen's unified endpoint, OpenRouter, Groq, Together, Fireworks, DeepSeek,
-  Mistral, xAI, Cerebras, DeepInfra, Gemini's OpenAI-compatible endpoint, Ollama, LM Studio,
-  llama.cpp server, a LiteLLM proxy, and OpenAI itself.
-- `anthropic_messages` — Anthropic Messages with `tool_use`/`tool_result`, streaming. Covers
-  Anthropic and Anthropic-compatible endpoints (e.g. OpenCode Zen's `/zen/v1/messages`).
-- `openai_responses` — OpenAI Responses API with function tools. Covers OpenAI's newer API and
-  providers that route some models there (OpenCode Zen GPT models, NanoGPT).
+- `openai_chat` — `OpenAIChatModel` (Chat Completions with tools, streaming), with
+  `OpenAICompatibleProvider(name, base_url=, api_key=, http_client=)`, `OpenAIProvider` for
+  OpenAI itself, or a named pydantic-ai provider. Covers vLLM, NanoGPT, OpenCode Zen's unified
+  endpoint, OpenRouter, Groq, Together, Fireworks, DeepSeek, Mistral, xAI, Cerebras,
+  DeepInfra, Gemini's OpenAI-compatible endpoint, Ollama, LM Studio, llama.cpp server, a
+  LiteLLM proxy, and OpenAI itself.
+- `anthropic_messages` — `AnthropicModel` with `AnthropicProvider(api_key=, base_url=,
+  http_client=)`. Covers Anthropic and Anthropic-compatible endpoints (e.g. OpenCode Zen's
+  `/zen/v1/messages`).
+- `openai_responses` — `OpenAIResponsesModel` with `OpenAIProvider` or
+  `OpenAICompatibleProvider`. Covers OpenAI's newer API and providers that route some models
+  there (OpenCode Zen GPT models, NanoGPT).
 
-Adapters translate between one internal message/tool-call model (what runs persist) and the
-wire format, and normalize usage (input/output tokens) and stop reasons.
+pydantic-ai normalizes tool calls, streaming, usage (input/output tokens) and stop reasons
+across the three. A run's message history is pydantic-ai's own list of `ModelMessage`s,
+stored as JSON with `ModelMessagesTypeAdapter`; mcpelevator has no message model of its own.
 
 **Auth styles:** `bearer` (`Authorization: Bearer`), `x-api-key` (Anthropic), `api-key`
-header (Azure OpenAI), `none`, plus arbitrary extra headers.
+header (Azure OpenAI), `none`, plus arbitrary extra headers. The API key goes to the
+provider object; any other header goes on its HTTP client.
 
 **Presets** are data: one entry per provider with display name, default base URL, wire
-format, auth style, and how to list models (path + response shape). They live in one module
+format (which names the pydantic-ai model class), provider class, auth style, and how to list
+models (path + response shape). A preset uses pydantic-ai's named provider where one exists
+(OpenRouter, Groq, Together, Fireworks, DeepSeek, Mistral, xAI, Cerebras, Ollama, vLLM,
+LiteLLM, Azure), and otherwise `OpenAICompatibleProvider`, `OpenAIProvider` or
+`AnthropicProvider` with a base URL (NanoGPT, OpenCode Zen, Synthetic, DeepInfra, LM Studio,
+llama.cpp, the Custom presets). They live in one module
 (`agent/presets.py`), one entry per provider, like catalog sources are one module + one line.
 v1 ships roughly 25 presets, including vLLM, NanoGPT, OpenCode Zen, Synthetic, OpenRouter, Ollama, LM
 Studio, llama.cpp, LiteLLM proxy, OpenAI, Anthropic, Gemini (OpenAI-compatible), Groq,
@@ -135,30 +166,38 @@ independent of its wire format: Synthetic, for example, is documented (secondhan
 models at the OpenAI-style `https://api.synthetic.new/openai/v1/models` while serving inference
 over Anthropic Messages at `https://api.synthetic.new/anthropic`.
 
-**Models are never hardcoded.** The model picker loads the provider's model list live
-(`GET <base>/models` or the preset's listing path), cached for a few minutes with a refresh
+**Models are never hardcoded.** The model picker loads the provider's model list live.
+pydantic-ai has no model listing, so it goes through the SDK clients the extras already
+install (`AsyncOpenAI(...).models.list()`, `AsyncAnthropic(...).models.list()`) or
+`GET <base>/models` (or the preset's listing path), cached for a few minutes with a refresh
 control, and always allows typing a model id by hand (for providers that don't list, or list
 wrongly). There is no default model: a new profile or trigger has an empty model until one is
 chosen. Capabilities (tool calling, context length) come from the provider's listing metadata
 when it carries them (OpenRouter's `supported_parameters`, for example) and otherwise from the
 **Test** action.
 
-**Test** sends a tiny tool-calling request to the chosen provider+model and reports: reachable,
+**Test** sends a tiny tool-calling request to the chosen provider+model, through the same
+pydantic-ai model and provider a run would use, and reports: reachable,
 authenticated, model exists, tool calls work. A failure names the likely cause (for vLLM: not
 started with `--enable-auto-tool-choice` and a `--tool-call-parser`). Test never stores
 anything.
 
 Provider calls go out from the control plane with no caller headers forwarded, with timeouts,
-and honor the container's proxy settings like other outbound `httpx` calls.
+and honor the container's proxy settings like other outbound HTTP calls (the HTTP client
+mcpelevator hands each provider object is where both are set). `PYDANTIC_AI_NO_BANNER=1` is
+set so the package prints no banner on the first run.
 
 ### Agent profiles
 
 An **Agent profile** is a named, reusable configuration: provider, model, system prompt
 (appended to a fixed base prompt that describes mcpelevator and the tool rules), sampling
 options (temperature, max output tokens, and a free-form JSON object of extra request
-parameters passed through verbatim — this is where vLLM/OpenRouter-specific options such as
-`top_k`, `repetition_penalty`, `reasoning` or provider routing go), and limits (max steps per
-run, max total tokens per run, wall-clock timeout).
+parameters passed through verbatim as pydantic-ai's `ModelSettings(extra_body=...)` — this is
+where vLLM/OpenRouter-specific options such as `top_k`, `repetition_penalty`, `reasoning` or
+provider routing go), and limits (max steps per run, max total tokens per run, wall-clock
+timeout). Steps and tokens are pydantic-ai `UsageLimits` (`request_limit`,
+`tool_calls_limit`, `total_tokens_limit`), which end the run with `UsageLimitExceeded` (status
+`stopped_by_limit`); the wall-clock timeout is ours, around the run's task.
 
 Its **tool policy**:
 
@@ -212,6 +251,21 @@ Its **tool policy**:
 Tools outside the profile's policy are not offered to the model at all (not listed), and are
 refused if the model calls one anyway.
 
+**The gate is pydantic-ai toolset wrappers** around the control MCP toolset (`MCPToolset`, see
+RBAC), built per run from the snapshot and the classification table:
+
+- a `FilteredToolset` whose filter function drops every tool outside the tier ceiling and the
+  allow/deny lists, so it is never listed;
+- an `ApprovalRequiredToolset` whose `approval_required_func(ctx, tool_def, args)` decides,
+  from the table and the call's arguments, whether the call is in the confirm set (host-code,
+  hosted-tool invocations, privilege changes, destructive tools) and, in an unattended run,
+  whether it is outside the trigger's pre-authorized set. A call that needs one ends the run
+  with `DeferredToolRequests` (see Approvals). Where the decision needs the target server's
+  stored config, the gate's own `call_tool` may raise `ApprovalRequired` instead;
+- the gate's own `WrapperToolset`, whose `call_tool(name, tool_args, ctx, tool)` refuses a
+  call to a tool the filter dropped, re-checks the agent switches before every call, applies
+  the credential rule and unseals approved values (Data exposure, Approvals).
+
 Admins create providers and profiles. Each profile has a visibility: admins only, or all users
 with the agent enabled. Members use profiles; they don't see provider API keys or base URL
 headers.
@@ -228,12 +282,13 @@ tool calling with `--jinja`). The *model* is one GGUF file.
 **The model registry** is a separate public repository,
 [`mcpelevator/model-registry`](https://github.com/mcpelevator/model-registry), holding one `registry.json`, so the choice of models changes
 without an mcpelevator release and no model list lives in this codebase. Each entry has: id,
-display name, one-line "good for" text, download URL (a Hugging Face `resolve` URL or a path
-relative to the registry), size in bytes, SHA-256, quantization, context length, minimum free
+display name, one-line "good for" text, the file on Hugging Face (`repo`, `revision` as a full
+commit SHA, `filename`), size in bytes, SHA-256, quantization, context length, minimum free
 RAM, license name and URL, an optional chat template (Jinja text), whether to turn the
 model's thinking off (sent per request as `chat_template_kwargs`), the minimum engine build,
 and when and on which engine build the registry's CI last verified it. The document has a `schema_version`;
-mcpelevator refuses a version it doesn't know.
+mcpelevator refuses a version it doesn't know. The registry repo defines entries and the
+document as pydantic models and generates the committed JSON Schema from them.
 
 - **Data only, never a command line.** An entry has no free-form `llama-server` arguments.
   mcpelevator builds the whole argv itself from typed fields: the context length (capped by
@@ -243,37 +298,52 @@ mcpelevator refuses a version it doesn't know.
   as a flag. No entry field can name a host, port, key or file path, so a
   registry can't expose the server, change its key, or make it read or write elsewhere. A
   setting a future model needs becomes a new typed field and a schema version, not argv.
-  Download URLs must be `https`; text fields are shown as plain text, never as HTML.
+  An entry names no URL either: the download host is Hugging Face or the mirror the instance
+  sets, never the entry's. Text fields are shown as plain text, never as HTML.
 
-- **Signed.** The registry publishes `registry.json.sig`, an Ed25519 signature made with a
-  key held by the maintainer, not by CI. mcpelevator embeds the public key and refuses an
-  unsigned or badly signed registry (`cryptography` is already a dependency).
-- **Verified by CI.** The registry repo's CI checks the schema, downloads every file, checks
-  size and hash, then starts the pinned engine with each model and runs a small tool-calling
-  check (pick the right tool from several, pass well-formed arguments, answer without a tool
-  when none fits, act on a tool's result), on x64 and arm64. The build step publishes only
-  entries with a passing report and stamps each with when and on which engine build it
-  passed. "Capable of tool calling" is a tested fact, not a claim. The registry's CI pins its
-  own engine (`engine.json`); it and mcpelevator's pin move together.
-- **Overridable.** Settings carry the registry URL and public key, so a fork, a company mirror
-  or an air-gapped copy (with files served relative to it) works the same way.
+- **Signed, keyless.** The registry is signed with Sigstore from the registry repo's release
+  workflow, which runs in a GitHub Environment with required reviewers, so a person approves
+  every release and no maintainer holds a long-lived key (there is no key to lose or leak).
+  The release publishes `registry.json` with its bundle, `registry.json.sigstore.json`.
+  mcpelevator verifies it with the `sigstore` package against the pinned signing identity
+  (`https://github.com/mcpelevator/model-registry/.github/workflows/release.yml@refs/heads/main`,
+  issuer `https://token.actions.githubusercontent.com`) using an offline trust root, so
+  verification itself makes no network calls. An unsigned registry, a bad bundle or another
+  identity is refused.
+- **Verified by CI.** The registry repo's CI checks the schema (and that the committed JSON
+  Schema matches the models), downloads every file, checks size and hash, then starts the
+  pinned engine with each model and runs a small tool-calling check (pick the right tool from
+  several, pass well-formed arguments, answer without a tool when none fits, act on a tool's
+  result), on x64 and arm64. The check is a `pydantic-evals` dataset driving a pydantic-ai
+  `Agent` with `OpenAIChatModel` and `OpenAICompatibleProvider(base_url=<llama-server>/v1)`
+  and stub tools, so it tests the model through the same client stack mcpelevator's agent
+  uses. The build step publishes only entries with a passing report and stamps each with
+  when and on which engine build it passed. "Capable of tool calling" is a tested fact, not a
+  claim. The registry's CI pins its own engine (`engine.json`); it and mcpelevator's pin move
+  together.
+- **Overridable.** Settings carry the registry URL and the expected signing identity
+  (workflow identity and issuer) instead of a public key, so a fork, a company registry or an
+  air-gapped copy works the same way. Model files come from a Hugging Face mirror set with
+  `HF_ENDPOINT`.
 - **No rollback, no freeze.** The signed document carries a `sequence` that every published
-  version increases, and an `expires_at` (90 days after the build; the maintainer re-signs,
-  and the registry's weekly CI run fails three weeks ahead as the reminder).
+  version increases, and an `expires_at` (90 days after the build). Re-signing means running
+  the release workflow and approving it; the registry's weekly CI run fails three weeks ahead
+  as the reminder.
   mcpelevator refuses a registry whose sequence is below its **floor**, so a replayed older
   file can't bring back a withdrawn entry. The floor is the higher of two values:
-  - the highest sequence this instance has accepted for that public key, kept in the
+  - the highest sequence this instance has accepted for that signing identity, kept in the
     database (not in the cache, so clearing the cache or `<data_dir>/local-model/` doesn't
-    lower it, and switching the URL to a mirror of the same key doesn't either);
-  - for the default key only, a minimum sequence embedded in each mcpelevator release and
-    raised when one ships. A fresh install or a wiped database therefore starts at the
+    lower it, and switching the URL to a mirror signed by the same identity doesn't either);
+  - for the default identity only, a minimum sequence embedded in each mcpelevator release
+    and raised when one ships. A fresh install or a wiped database therefore starts at the
     registry as it stood at that release, not at zero.
 
   The cached copy is only ever replaced by a newer verified one. Past `expires_at` (a blocked
   or stale fetch), nothing new can be downloaded; models already downloaded keep working. A
-  different public key (a fork or company registry) is a different lineage: its floor starts
-  at zero, so its first fetch trusts any unexpired document signed by that key. That is stated
-  in Settings when the key is changed, and `expires_at` bounds how old that document can be.
+  different signing identity (a fork or company registry) is a different lineage: its floor
+  starts at zero, so its first fetch trusts any unexpired document signed by that identity.
+  That is stated in Settings when the identity is changed, and `expires_at` bounds how old
+  that document can be.
   Withdrawing a model therefore also means releasing mcpelevator with a raised floor when
   the withdrawal is urgent.
 - **Withdrawal.** An entry the newer registry drops or marks `withdrawn` (with a reason) can't
@@ -284,17 +354,24 @@ mcpelevator refuses a version it doesn't know.
   above).
 
 **The engine is pinned in mcpelevator's code, not the registry.** The engine is executable
-code; a model is data. Pinning the engine (release tag plus per-architecture asset URL and
-SHA-256) in a reviewed module means a compromised registry can't make an instance download
-and run a new binary. Bumping it is an ordinary PR, like a lockfile. A registry entry that
+code; a model is data. The pin is a llama.cpp release tag (releases are semver tags such as
+`v1.1.1` now, and their assets carry the build number, e.g.
+`llama-b12977-bin-ubuntu-x64.tar.gz`), the per-architecture `.tar.gz` asset and its SHA-256.
+When the pin is bumped, the assets are also checked against llama.cpp's build-provenance
+attestations (`gh attestation verify --repo ggml-org/llama.cpp`). Keeping the pin in a
+reviewed module means a compromised registry can't make an instance download and run a new
+binary. Bumping it is an ordinary PR, like a lockfile. A registry entry that
 needs a newer engine than the instance pins shows "needs a newer mcpelevator" and can't be
 downloaded. An architecture without a prebuilt asset shows the feature as unavailable.
 
 **Download.** Settings → Agent → Local model lists the registry's entries with size, RAM need,
-license and "good for" text. Download checks free disk first, fetches the engine (if not
-present) and the model into `<data_dir>/local-model/`, resumes an interrupted transfer, and
-verifies size and SHA-256 before moving the file into place; a mismatch deletes it. Progress
-streams to the page. **Remove** deletes the files. One model is active at a time; others can
+license and "good for" text. Download checks free disk first, then fetches into
+`<data_dir>/local-model/` the engine (if not present; the pinned asset, checked against its
+pinned SHA-256) and the model, with `huggingface_hub.hf_hub_download(repo, filename,
+revision=<commit>)`, which resumes an interrupted transfer and honors `HF_ENDPOINT` mirrors.
+`hf_hub_download` checks size only, so mcpelevator verifies the entry's SHA-256 itself
+(`hashlib`) before moving the file into place; a mismatch deletes it. Progress streams to the
+page. **Remove** deletes the files. One model is active at a time; others can
 stay downloaded.
 
 **Running.** A supervised process (`agent/local_model.py`), not an MCP server unit:
@@ -337,12 +414,19 @@ trigger, never loosen them.
     visible). The UI states the trade-off: the agent diagnoses failures less well, because the
     log tail is usually the answer.
 
+  Masking runs in a pydantic-ai history processor (the `ProcessHistory` capability on the
+  run's `Agent`), which runs before every model request: when the effective locality is
+  `remote` and masking is `masked`, it masks every tool result in the messages about to be
+  sent. Its output also replaces the run's history, so a result once masked stays masked.
+  Because it runs per request, it can read the provider's current locality (see below).
+
 **Credentials** — per profile:
 
 - `withhold` (default): credential-minting tools (`create_token`, `create_user_credential`,
   and any tool the classification flags as returning a credential) run, but the model receives
   "credential created, shown to the user"; the plaintext goes only to the chat panel (shown
-  once, like the UI's token dialog) and is never stored in the transcript.
+  once, like the UI's token dialog) and is never stored in the transcript. The gate's
+  `call_tool` wrapper does the swap, so the plaintext never enters pydantic-ai's history.
 - `disabled`: those tools are not offered to the model at all.
 
 There is no setting that sends a minted credential to the model.
@@ -372,11 +456,14 @@ out of the provider request and the stored transcript, and that `masked` applies
 
 Every run acts **as a user**: the person chatting, or the owner of the trigger/schedule
 (`owner_id`, NULL = admin-owned, same convention as `Server.owner_id`). The run's tool calls
-go to the control MCP's tool implementations, which call `/api` in-process; they must resolve
-to that user through `principal.resolve`, so visibility, the local-runner permission, member
-token-scope limits and every other `policy` predicate apply unchanged. The effective
-permission is the intersection of (the user's permissions) ∩ (the profile's tool policy) ∩
-(for triggers, the pre-authorized set, with approval as the escape hatch).
+go to the control MCP's tool implementations, which call `/api` in-process. The run reaches
+them as an MCP client: `pydantic_ai.mcp.MCPToolset` pointed at `/api/mcp`, with an
+`httpx2.AsyncClient` on `httpx2.ASGITransport(app)` onto the same FastAPI app and a run-scoped
+credential header (`MCPToolset`'s `headers` may be a function of the run context). The calls
+must resolve to that user through `principal.resolve`, so visibility, the local-runner
+permission, member token-scope limits and every other `policy` predicate apply unchanged.
+The effective permission is the intersection of (the user's permissions) ∩ (the profile's
+tool policy) ∩ (for triggers, the pre-authorized set, with approval as the escape hatch).
 
 Switches, mirroring the control MCP's:
 
@@ -400,20 +487,25 @@ An **Agent run** row: id, origin (`chat` / `trigger` / `schedule`), user it acts
 (snapshotted: provider id, model, policy and limits copied at start so editing a profile
 doesn't change a run mid-way), status (`running`, `awaiting_approval`, `succeeded`,
 `failed`, `cancelled`, `timed_out`, `stopped_by_limit`), created/finished times, token usage
-totals, the triggering event (for trigger runs), and the page context (for chat). Messages and
-tool calls are child rows in the internal message model.
+totals, the triggering event (for trigger runs), and the page context (for chat). The
+conversation is pydantic-ai's message history, stored on the run as
+`ModelMessagesTypeAdapter` JSON (`result.all_messages()`), plus the pending
+`DeferredToolRequests` when the run is paused.
 
 Runs execute as asyncio tasks owned by an agent supervisor in the control plane. On boot,
 runs that were `running` are marked failed with "interrupted by restart" (a model call in
-flight can't be resumed); runs `awaiting_approval` stay paused and resume when answered.
+flight can't be resumed); runs `awaiting_approval` stay paused and resume when answered, with
+a fresh `Agent` built from the snapshot (see Approvals).
 
 Concurrency limits: a global cap on concurrently running runs, and at most one active run per
 trigger per server. Retention: a runtime setting for how long finished runs are kept
 (default 30 days), swept like usage buckets.
 
 Transcripts store tool arguments and results as returned by the control MCP, which already
-never returns sealed values. They are scrubbed with `debug.scrub` before storage as a second
-line of defence. Provider API keys never enter the transcript.
+never returns sealed values. Before the history JSON is written, values in tool-call
+arguments that will be secret are sealed with the same `sealed.py` function Approvals use,
+and everything is scrubbed with `debug.scrub` as a second line of defence. Provider API keys
+never enter the transcript.
 
 ### Chat panel
 
@@ -432,8 +524,11 @@ Confirmations in chat appear inline as an action card naming the tool and its ar
 **Approve** / **Deny**. A user can also **Stop** a running run.
 
 Streaming: SSE from the backend, the same pattern the logs route uses, carrying run events
-(text deltas, tool call started/finished, status changes). The stream is read-only; the
-backend run is the source of truth.
+(text deltas, tool call started/finished, status changes). The run reads them from
+`agent.run_stream_events()` (`PartStartEvent`/`PartDeltaEvent` for text,
+`FunctionToolCallEvent`/`FunctionToolResultEvent` for tools, `AgentRunResultEvent` at the end)
+and maps them to the SSE schema, passing the same masking and `<hidden>` rules as storage.
+The stream is read-only; the backend run is the source of truth.
 
 ### Event triggers
 
@@ -491,7 +586,9 @@ chosen rule: pre-authorized per trigger, approval as the backstop.
 ### Schedules
 
 An **Agent schedule** is the same as a trigger with a schedule instead of an event filter:
-standard 5-field cron in a chosen time zone, plus the same profile, instruction,
+standard 5-field cron in a chosen time zone, parsed and stepped with `cronsim`
+(`CronSim(expr, start)` yields the fire times; `.explain()` gives the UI a readable
+description), plus the same profile, instruction,
 pre-authorized set and owner. A missed fire (instance down) runs once at startup if it was
 missed by less than a grace period, otherwise skipped and noted. Triggers and schedules can
 share one table with a `kind` column; the builder's call.
@@ -499,7 +596,19 @@ share one table with a `kind` column; the builder's call.
 ### Approvals
 
 When an unattended run reaches a call that needs one, it records an **Approval** (run, tool,
-arguments, requested at, expires at) and the run moves to `awaiting_approval`. Approvals show:
+arguments, requested at, expires at) and the run moves to `awaiting_approval`.
+
+**How a pause works.** Every run is started with `output_type=[str, DeferredToolRequests]`.
+When the gate's `ApprovalRequiredToolset` marks a call, pydantic-ai ends the run with a
+`DeferredToolRequests` whose `approvals` are the pending tool calls, each with its
+`tool_call_id`. The agent supervisor writes one Approval row per call and stores the history
+JSON and the `DeferredToolRequests` (`TypeAdapter(DeferredToolRequests)`) on the run, sealing
+first (below). An answer, also after a restart, resumes the run with a fresh `Agent` built
+from the snapshot: `agent.run(message_history=..., deferred_tool_results=
+DeferredToolResults(approvals={tool_call_id: True | ToolDenied(reason)}))`. A chat
+confirmation is the same pause.
+
+Approvals show:
 
 - in the chat panel (a badge count and the action card in the run),
 - in the Activity feed as a new category,
@@ -526,6 +635,15 @@ env and scripts in the UI. So the rule follows `sealed.py`, not a blanket mask:
   This is the one other place a value is decrypted besides `runners.build_spec`: one helper in
   `sealed.py` (e.g. `open_for_execution`), called only by the approval executor, never in a
   response, log line or transcript. CLAUDE.md's "Secret env" paragraph is updated to name it.
+  Where each step hooks into pydantic-ai: the sealing runs in the code that turns
+  `DeferredToolRequests` into Approval rows, over both the Approval's arguments and the
+  matching tool-call arguments in the history before it is stored, so the paused run's JSON
+  never holds the plaintext. The approval executor is the gate's `call_tool` wrapper on a
+  resumed run: it calls `open_for_execution` only when pydantic-ai marks the call approved
+  (`ctx.tool_call_approved`) and its `ctx.tool_call_id` matches an approved Approval row, then
+  forwards the call to `MCPToolset`. Unsealed values are not passed back through
+  `ToolApproved(override_args=...)`: pydantic-ai substitutes those for the call's arguments,
+  which could then reach the run's events and history.
   A test covers approving a `create_server` with a new secret and an `update_server` that
   replaces one.
   A test covers an `update_server` that replaces an existing secret under an innocuous key
@@ -539,11 +657,12 @@ env and scripts in the UI. So the rule follows `sealed.py`, not a blanket mask:
   covers a secret under an innocuous env key marked secret, and a webhook payload with no
   arguments.
 
-Who may answer: the run's user, or any admin. **Approve** runs the call and the loop
-continues; **Deny** returns a refusal to the model as the tool result and the loop continues
-(the model can report or try something else). An approval expires after a configurable
-timeout (default 24 hours) and is treated as Deny. The approver and decision are recorded on
-the run.
+Who may answer: the run's user, or any admin. **Approve** (`True` in
+`DeferredToolResults.approvals`) runs the call and the loop continues; **Deny**
+(`ToolDenied(reason)`) returns a refusal to the model as the tool result and the loop
+continues (the model can report or try something else). An approval expires after a
+configurable timeout (default 24 hours) and is treated as Deny. The approver and decision
+are recorded on the run.
 
 ### Settings and UI surfaces
 
@@ -565,6 +684,21 @@ if it is, the agent's runs must not be able to edit their own profile, trigger, 
 the agent switches (no self-escalation), and those tools follow the "a new tool updates the
 control MCP docs" convention.
 
+### Dependency risks
+
+- **pydantic-ai's `mcp` extra caps FastMCP.** `pydantic-ai-slim[mcp]` requires
+  `fastmcp-slim[client]>=3.3.0,<4.2.6`. mcpelevator declares `fastmcp>=4.2.4,<5` and its
+  `uv.lock` holds `fastmcp` and `fastmcp-slim` 4.2.4, which fits, but 4.2.7 is out: adopting
+  the extra blocks FastMCP upgrades (and the bridge and control MCP ride on FastMCP) until
+  pydantic-ai lifts the cap. The fallback is to skip the extra and wrap FastMCP's own `Client`
+  (over the same `httpx2.ASGITransport`) as a pydantic-ai toolset, a small `AbstractToolset`
+  subclass of ours.
+- **pydantic-ai releases near-daily.** It is pinned exactly, and a bump is a PR that runs the
+  agent tests, including approve/deny across a restart from stored JSON.
+- **The Sigstore trust root is offline.** Verification uses the trust root that ships with
+  the `sigstore` package (or a pinned trusted-root file), so a Sigstore root rotation needs a
+  `sigstore` bump in an mcpelevator release.
+
 ## Decided by the operator
 
 - What reaches the model, credential handling, and whether the agent may write plain values
@@ -580,7 +714,8 @@ control MCP docs" convention.
 - A chat panel that can be opened from any page.
 - Event triggers and schedules, in addition to chat.
 - Unattended runs: pre-authorized per trigger, with approval as the backstop.
-- Approach 1: in-process agent, own adapters, provider registry.
+- Approach 1: in-process agent with a provider registry.
+- Outsource to maintained packages wherever possible.
 
 ## Calls made in this design (not yet confirmed by the operator)
 
@@ -588,6 +723,11 @@ control MCP docs" convention.
   provider locality defaulted per preset. (The operator chose that these are admin/user
   settings rather than fixed rules; the defaults are my call.)
 
+- Packages: `pydantic-ai-slim[openai,anthropic,mcp]`, pinned exactly, for models,
+  providers, the loop, the MCP client, streaming, usage limits and approvals; `cronsim` for
+  schedules; `huggingface_hub` for model downloads; `sigstore` to verify the registry. In the
+  registry repo, `pydantic-evals` drives the tool-calling check. LiteLLM, any-llm and the
+  OpenAI Agents SDK were weighed and not chosen (Approaches considered).
 - Three wire formats; Bedrock/Vertex deferred.
 - Admins own providers and profiles; members use visible profiles.
 - Global agent switch off by default; a per-user agent flag.
@@ -604,30 +744,33 @@ control MCP docs" convention.
 - Chat confirmations are Approvals, so they survive a closed drawer.
 - Enforcement off: runs act as the local admin, matching the rest of the control plane.
 - 30-day default run retention.
-- Local model: llama.cpp `llama-server` as the engine, pinned in code; argv built only by
-  mcpelevator from typed registry fields; a signed registry with a rising `sequence` (floor kept in the
-  database per key, plus a release-embedded minimum for the default key) and an `expires_at`
-  (maintainer-held Ed25519 key) verified by its own CI; loopback with a per-process key,
+- Local model: llama.cpp `llama-server` as the engine, pinned in code (release tag,
+  per-architecture `.tar.gz` asset and SHA-256, attestations checked when bumping); argv built
+  only by mcpelevator from typed registry fields; entries point at a Hugging Face repo, commit
+  and filename, SHA-256-verified by mcpelevator; a registry signed keyless with Sigstore by
+  its release workflow behind a required-reviewer Environment, with a rising `sequence` (floor
+  kept in the database per signing identity, plus a release-embedded minimum for the default
+  identity) and an `expires_at`, verified by its own CI; loopback with a per-process key,
   start on demand, 10-minute idle stop, thread cap and `nice`, one request at a time.
 
 ## Left to the builder
 
-- How the run's identity reaches `principal.resolve` for in-process tool calls. The control
-  MCP's tools read the caller's headers from `get_http_request()`, so they need a real
-  (ASGI) request: e.g. the agent acts as an MCP client of `/api/mcp` over
-  `httpx.ASGITransport` with a run-scoped credential. Whatever the mechanism, it must resolve
+- What the run-scoped credential is. The transport is decided: the control MCP's tools read
+  the caller's headers from `get_http_request()`, so they need a real (ASGI) request, and the
+  run reaches them through `MCPToolset` over `httpx2.ASGITransport` with a run-scoped header
+  (see RBAC). Whatever the credential is, it must resolve
   in `principal.resolve`, be unusable from outside the process, die with the run, and carry
   exactly the user's identity. It must not depend on the control MCP's own global/per-user
   switches (the agent has its own), and the outer gate must not reject it when the control
   MCP is disabled for external clients (`_Gate._authorize` 404s today when the built-in
   server is disabled or absent, e.g. `MCPE_CONTROL_MCP=false`). A run paused for approval
   across a restart gets a fresh credential when it resumes.
-- The internal message model and how each adapter maps streaming tool-call deltas.
-- The cron parser (a small in-house parser or a dependency, weighed against the lean-deps
-  constraint).
+- Whether to adopt pydantic-ai's `mcp` extra or wrap FastMCP's `Client` as a toolset (see
+  Dependency risks).
 - The exact preset list and each preset's model-listing response shape.
 - SSE event schema for the chat stream.
-- Table layout (one table vs. two for triggers/schedules; messages as rows vs. JSON).
+- Table layout (one table vs. two for triggers/schedules; whether tool calls are also kept
+  as rows beside the history JSON, for the run view and retention).
 - Whether agent configuration is also exposed as control MCP tools (see above).
 - ADR: record "agent runs act as a user through the existing `/api` + `policy` path" and
   "triggers read the lifecycle journal" as `docs/adr/0006-*.md`.
