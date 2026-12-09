@@ -253,8 +253,19 @@ mcpelevator refuses a version it doesn't know.
   tested fact, not a claim.
 - **Overridable.** Settings carry the registry URL and public key, so a fork, a company mirror
   or an air-gapped copy (with files served relative to it) works the same way.
+- **No rollback, no freeze.** The signed document carries a `sequence` that every published
+  version increases, and an `expires_at` (the registry's CI re-signs well before it).
+  mcpelevator refuses a registry whose sequence is lower than the cached copy's, so a
+  replayed older file can't bring back a withdrawn entry, and the cached copy is only ever
+  replaced by a newer verified one. Past `expires_at` (a blocked or stale fetch), nothing new
+  can be downloaded; models already downloaded keep working. Changing the registry URL or
+  key in Settings is the one thing that resets the sequence.
+- **Withdrawal.** An entry the newer registry drops or marks `withdrawn` (with a reason) can't
+  be downloaded. If it's already downloaded, the Local model refuses to start it and shows
+  the reason; the admin removes it or picks another model.
 - The registry is cached in `<data_dir>`, refreshed on opening the Local model page and at
-  most daily, and the last good copy is used when the fetch fails.
+  most daily, and the last good copy is used when the fetch fails (subject to the rules
+  above).
 
 **The engine is pinned in mcpelevator's code, not the registry.** The engine is executable
 code; a model is data. Pinning the engine (release tag plus per-architecture asset URL and
@@ -578,7 +589,8 @@ control MCP docs" convention.
 - Enforcement off: runs act as the local admin, matching the rest of the control plane.
 - 30-day default run retention.
 - Local model: llama.cpp `llama-server` as the engine, pinned in code; argv built only by
-  mcpelevator from typed registry fields; a signed registry
+  mcpelevator from typed registry fields; a signed registry with a rising `sequence` and an
+  `expires_at`
   (maintainer-held Ed25519 key) verified by its own CI; loopback with a per-process key,
   start on demand, 10-minute idle stop, thread cap and `nice`, one request at a time.
 
