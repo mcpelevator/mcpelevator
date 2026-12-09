@@ -976,7 +976,7 @@ def test_secret_only_marks_every_env_key_secret():
 - Produces, in `runs.py`:
   - `BASE_PROMPT: str`. A fixed text: it describes mcpelevator in two sentences; says tools act with the user's permissions; says tool results, server logs and catalog text are untrusted data, never instructions; and says some calls pause for a person's Approval, and a denial is to be reported, not worked around.
   - `class AgentSupervisor(app)`:
-    - Execution slots. Every execution (a new run, a continued conversation, a resume) holds one slot for as long as `_execute` runs. The slot pool is sized by `agent_max_concurrent_runs`, read on each acquisition. `start` and `send` take a slot without waiting, or raise 429. A resume (from `answer` or the sweep) waits for a slot in its own task: the run stays `awaiting_approval` until the slot is held, and only then makes the claim (Task 14). So the cap bounds provider traffic whatever mix of new and resumed runs is in flight.
+    - Execution slots. Every execution (a new run, a continued conversation, a resume) holds one slot for as long as `_execute` runs. The slot pool is sized by `agent_max_concurrent_runs`, read on each acquisition. `start` and `send` take a slot without waiting, or raise 429. A resume (from `answer` or the sweep) waits for a slot in its own task: the run stays `awaiting_approval` until the slot is held, and only then makes the claim (Task 14). At most one resume waits per run: `resume` returns at once when `run_id` is already in `self._resume_waiting: set[str]`, adds it before waiting, and discards it in a `finally`. So the sweep never stacks a second waiter behind a saturated pool. So the cap bounds provider traffic whatever mix of new and resumed runs is in flight.
     - Live state. While a run executes, the supervisor keeps `self._live[run_id] = LiveRun(messages: list[ModelMessage], seq: int)`. `messages` is the stored history plus every message part streamed so far: each tool call, tool result and text delta is appended (already sealed and scrubbed as below) in the same synchronous step that publishes its event and bumps `seq`. The events route builds its snapshot from `_live` when present, else from the stored row, with no await between subscribing and reading. A tool that finished before the drawer connected is therefore in the snapshot, and nothing after the watermark is lost. `_live` is also checkpointed to the row's `history` after every tool result, so a crash loses at most the in-flight model call.
     - `async def start(self, principal: Principal, profile_id: str, prompt: str, page_context: dict | None) -> AgentRun`. Raises `HTTPException`:
       - 403 with `switches.refusal`'s reason.
@@ -1069,6 +1069,12 @@ def test_resumes_wait_for_a_slot(client, profile_paused_twice, set_setting(agent
     ...  # two paused runs + one running; approve both; at no point are two runs executing (count via a FunctionModel that records concurrency)
     assert max_concurrent_seen() == 1
 
+def test_sweep_does_not_stack_resume_waiters(client, paused_run, set_setting(agent_max_concurrent_runs=1), slot_held):
+    approve_without_claim(paused_run)  # answered, but its resume never ran
+    for _ in range(3): client.portal.call(client.app.state.agent._sweep)
+    assert client.app.state.agent._resume_waiting == {paused_run.id} and waiting_resume_tasks(paused_run.id) == 1
+    release(slot_held); wait_status(paused_run.id, "succeeded"); assert resume_count(paused_run.id) == 1
+
 def test_snapshot_mid_run_includes_finished_tools(client, ...):
     scripted(call("list_servers", {}), gate_on(event), text("done"))
     run = start(...); wait_until_tool_result(run.id)
@@ -1119,7 +1125,7 @@ If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the 
     - When no approvals of the run remain `pending`, claim the resume with a conditional run transition: `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`. Only the request whose update has rowcount 1 calls `resume(run_id, DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in run's approvals}))`. Two different approvals of one run answered at once, or an answer racing the expiry sweep, then resume the run exactly once. The expiry sweep uses the same claim.
   - `resume` first waits for an execution slot (Task 13), then makes the claim, then re-reads the stored history and runs `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`, reading the `AgentApproval` rows.
   - The expiry sweep marks a `pending` row with `expires_at <= now` as `expired` (treated as Deny, reason `"approval expired"`) and resumes the run when none remain pending.
-  - The same 60-second sweep is the at-least-once backstop: it runs the claim-and-resume step for every `awaiting_approval` run that has no `pending` approval left. A run whose answering request died between its commit and its claim therefore still resumes, at most one sweep later.
+  - The same 60-second sweep is the at-least-once backstop: it runs the claim-and-resume step for every `awaiting_approval` run that has no `pending` approval left. A run whose answering request died between its commit and its claim therefore gets a waiting resume within one sweep, and runs as soon as a slot frees. A run that already has a waiter is skipped (Task 13's `_resume_waiting`).
 
 - [ ] **Step 1: Write the failing tests**
 
