@@ -871,12 +871,23 @@ def test_preauthorized_set_defers_everything_else(client, admin):
 - Produces:
   - `def will_be_secret(stored: dict[str, str], incoming: dict[str, str], secret: set[str] | None, *, credential_headers: bool = False) -> set[str]`. Returns the keys of `incoming` that will be stored sealed: those in `secret`, or, when `secret is None`, those already sealed in `stored`. With `credential_headers=True` it adds keys whose lowercase name is in `registry.portable._CREDENTIAL_HEADERS` (move that set into `sealed.py` as `CREDENTIAL_HEADERS` and import it back into `portable.py`). `resolve` must call `will_be_secret(stored, incoming, secret)` for its `is_secret` decision, so the approval mask and the save can't disagree.
   - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None) -> dict`. Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, set(secret_env) if "secret_env" in container else None, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools return a copy unchanged.
+  - `WRITE_ONLY_ARG_FIELDS = frozenset({"oidc_client_secret", "oauth_client_secret"})`: the write-only credential fields outside `env` (`SettingsUpdate.oidc_client_secret`, `ServerCreate`/`ServerUpdate.oauth_client_secret`). `seal_call_args` also seals, for every tool and at any depth, each value under one of these keys that is not `""` or `HIDDEN`, so an `update_settings` Approval never holds a usable OIDC client secret. `open_for_execution` unseals them too.
   - `def display_args(args: dict) -> dict`. Returns a deep copy with every sealed string replaced by `HIDDEN`, for the chat card, the run view and the stream.
-  - `def open_for_execution(args: dict) -> dict`. Returns a deep copy with every sealed string value under an `env` mapping unsealed. Its docstring states that only `agent.gate.CallGate` may call it.
+  - `def open_for_execution(args: dict) -> dict`. Returns a deep copy with every sealed string value under an `env` mapping or a `WRITE_ONLY_ARG_FIELDS` key unsealed. Its docstring states that only `agent.gate.CallGate` may call it.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```python
+def test_write_only_fields_are_sealed_for_any_tool():
+    args = sealed.seal_call_args("update_settings", {"changes": {"oidc_client_secret": "opaque-0123", "oidc_label": "SSO"}}, None)
+    assert "opaque-0123" not in json.dumps(args) and "opaque-0123" not in json.dumps(sealed.display_args(args))
+    assert sealed.open_for_execution(args)["changes"]["oidc_client_secret"] == "opaque-0123"
+
+def test_every_secret_named_field_is_write_only_guarded():
+    fields = set(SettingsUpdate.model_fields) | set(ServerCreate.model_fields) | set(ServerUpdate.model_fields)
+    named = {f for f in fields if f != "secret_env" and any(w in f for w in ("secret", "password", "token"))}
+    assert named == sealed.WRITE_ONLY_ARG_FIELDS, named ^ sealed.WRITE_ONLY_ARG_FIELDS
+
 def test_resolve_and_will_be_secret_agree():
     stored = {"A": seal("1"), "B": "plain"}
     incoming = {"A": "2", "B": "3", "C": "4"}
@@ -936,7 +947,7 @@ def test_hidden_passthrough_is_untouched():
     - For every tool, by shape rather than by name: walk the result, and in every mapping that has an `env` mapping beside any of `id`, `runner` or `command` (a server detail, as `get_server`, `wait_for_server`, `list_servers` and every server write's response return it; a `registry.portable.PortableServer` entry in an `export_servers` document, which deliberately has no `id`; an `mcpServers` entry), each `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept. A name list would miss `wait_for_server` and every write that echoes the detail. Masking a mapping that only looks like a server costs nothing; missing one leaks a value.
     - Anything else passes through `debug.scrub` only.
   - `def apply_plain_values(tool: str, args: dict, exposure: Exposure) -> dict`. With `plain_values == "secret_only"`, for `create_server`/`update_server`, it sets the container's `secret_env` to every key in its `env`. Scripts and commands are unchanged. With `allow` it returns `args` unchanged.
-  - `def plain_values_refusal(tool: str, args: dict, exposure: Exposure) -> str | None`. Under `secret_only`, every other `writes_launch_config` tool that can carry an env value and has no `secret_env` to set gets a refusal when its arguments carry one: `install_from_catalog`/`install_from_repository` with a non-empty `env`, `import_server_definition` with a non-empty definition `env`, and `import_servers` with any server's `env` non-empty. The text is `"this profile stores values only as secrets: use get_catalog_server or get_repository_draft, then create_server"`. Otherwise `None`. `clone_server` copies stored values the agent didn't write, and `commit_blueprint` is already refused (Task 10). `PLAIN_VALUE_RULES: dict[str, Literal["rewrite", "refuse", "none"]]` names the handling of every `writes_launch_config` tool, and a test fails when one is missing.
+  - `def plain_values_refusal(tool: str, args: dict, exposure: Exposure) -> str | None`. Under `secret_only`, every other `writes_launch_config` tool that can carry an env value and has no `secret_env` to set gets a refusal when its arguments carry one: `install_from_catalog`/`install_from_repository` with a non-empty `env`, `import_server_definition` with a non-empty definition `env`, and `import_servers` with any entry's `env` or `headers` non-empty, in both shapes `service.import_mcp_servers` accepts (a wrapped `{"mcpServers": {...}}` map or a bare map of servers) and in an `mcpelevator.servers` document's `servers` list. A remote entry carries its auth as `headers`, which the import stores as `env` with no `secret_env`. The text is `"this profile stores values only as secrets: use get_catalog_server or get_repository_draft, then create_server"`. Otherwise `None`. `clone_server` copies stored values the agent didn't write, and `commit_blueprint` is already refused (Task 10). `PLAIN_VALUE_RULES: dict[str, Literal["rewrite", "refuse", "none"]]` names the handling of every `writes_launch_config` tool, and a test fails when one is missing.
   - `def scrub_messages(messages: list[ModelMessage]) -> list[ModelMessage]`. Applies `debug.scrub` to every text part, tool-call argument string value and tool-return string, for storage and streaming.
 
 - [ ] **Step 1: Write the failing tests**
@@ -999,6 +1010,8 @@ def test_every_launch_config_writer_has_a_plain_value_rule():
     ("install_from_catalog", {"entry_id": "x", "env": {"API_KEY": "v"}}),
     ("install_from_repository", {"url": "https://github.com/o/r", "env": {"API_KEY": "v"}}),
     ("import_servers", {"config": {"mcpServers": {"a": {"command": "x", "env": {"K": "v"}}}}}),
+    ("import_servers", {"config": {"r": {"url": "https://u.example/mcp", "headers": {"Authorization": "Bearer v"}}}}),  # bare map, headers only
+    ("import_servers", {"config": {"mcpServers": {"r": {"url": "https://u.example/mcp", "headers": {"X-Notes": "v"}}}}}),
 ])
 def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
     assert exposure.plain_values_refusal(tool, args, Exposure(plain_values="secret_only", ...))
@@ -1253,6 +1266,12 @@ def test_approving_create_server_with_a_new_secret(client, write_profile_confirm
 
 def test_approving_update_that_replaces_a_secret_under_an_innocuous_key(client, ...):
     ...  # server env {"NOTES": seal("old")}; update_server changes.env NOTES="new" (no secret_env); same assertions
+
+def test_update_settings_approval_never_stores_the_oidc_secret(client, admin_profile(allow=["update_settings"])):
+    scripted(call("update_settings", {"changes": {"oidc_client_secret": "opaque-0123"}}), text("ok"))
+    run = wait_status(start(...).id, "awaiting_approval"); appr = pending(run)[0]
+    assert "opaque-0123" not in appr.args + reload(run.id).history + (reload(run.id).deferred or "")
+    approve(appr); wait_status(run.id, "succeeded"); assert settings_oidc_secret_opens_to("opaque-0123")
 
 def test_two_approvals_answered_at_once_resume_the_run_once(client, destructive_profile, two_servers):
     scripted(calls(("delete_server", {"server_id": two_servers[0]}), ("delete_server", {"server_id": two_servers[1]})), text("done"))
