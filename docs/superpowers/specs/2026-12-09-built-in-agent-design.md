@@ -319,10 +319,27 @@ arguments, requested at, expires at) and the run moves to `awaiting_approval`. A
 - in the chat panel (a badge count and the action card in the run),
 - in the Activity feed as a new category,
 - through an optional **agent webhook** (its own URL + token setting, its own payload
-  carrying `kind`, run, trigger, tool and arguments summary), so an operator can be notified
+  carrying `kind`, run and trigger ids, the tool name and a link, never arguments), so an operator can be notified
   at 3am. The existing lifecycle webhook is left untouched: its documented payload has no
   `kind` and only carries server transitions, so mixing approvals into it would break
   receivers. The agent webhook reuses `lifecycle/delivery.py`'s retry/backoff code.
+
+**What an Approval shows.** The approver has to read what they're approving (a
+`setup_script` they can't see can't be judged), and they could already see a server's plain
+env and scripts in the UI. So the rule follows `sealed.py`, not a blanket mask:
+
+- Values the call itself marks secret (keys listed in its `secret_env`, and recognized HTTP
+  credential headers) are sealed before the Approval row is written and shown as `<hidden>`
+  everywhere: the row, the chat card, the run stream. Approving passes the sealed value through
+  to the tool, so the plaintext never sits in an Approval row.
+- Plain env values, scripts and commands are shown in full in the chat card and the run view,
+  to the users allowed to answer.
+- The Activity feed shows the run, trigger and tool name only, never arguments.
+- The agent webhook leaves the box, so it carries only ids, names, the tool name and a link
+  back to the run: no arguments at all.
+- Everything stored or streamed also passes `debug.scrub` as a second line of defence. A test
+  covers a secret under an innocuous env key marked secret, and a webhook payload with no
+  arguments.
 
 Who may answer: the run's user, or any admin. **Approve** runs the call and the loop
 continues; **Deny** returns a refusal to the model as the tool result and the loop continues
