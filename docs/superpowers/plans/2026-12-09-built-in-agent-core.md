@@ -662,7 +662,7 @@ def test_import_then_enable_is_gated_at_the_import():
 
 **Files:**
 - Create: `backend/app/agent/identity.py`, `docs/adr/0006-agent-runs-act-as-a-user.md`
-- Modify: `backend/app/auth/principal.py` (`credential_principal`), `backend/app/control_mcp.py` (`_authorize`), `backend/app/debug.py` (`fingerprint`, `scrub`)
+- Modify: `backend/app/auth/principal.py` (`credential_principal`), `backend/app/auth/control_plane.py` (`admin_credential_presented`), `backend/app/control_mcp.py` (`_authorize`), `backend/app/debug.py` (`fingerprint`, `scrub`)
 - Test: `backend/tests/test_agent_identity.py`
 
 **Interfaces:**
@@ -679,6 +679,8 @@ def test_import_then_enable_is_gated_at_the_import():
   - `user_id is None` → `Principal(user_id=None, name="agent run", role=ROLE_ADMIN, local_runners=True)`.
   - Otherwise the current `User`'s principal (`_effective_local_runners`), or `None` if the user is gone or inactive.
   - Enforcement off still resolves `LOCAL_ADMIN` first in `_resolve_uncached`, unchanged; that matches the spec.
+  - The check sits behind a new keyword, `credential_principal(..., run: bool = True)`; `run=False` skips it and judges the request's other credentials.
+- `control_plane.admin_credential_presented` gains `durable: bool = False`, passed on as `run=not durable`, and `would_lock_out` calls it with `durable=True`. The run credential is temporary and never handed to the operator, so it can't prove the operator keeps an admin login once enforcement turns on: an approved `update_settings` that enables `control_plane_auth` on a box with no admin token gets the existing 400, exactly as a browser without one does. The re-authorization check at `settings.py` ~L151 keeps counting the run, which is an ordinary authorization question.
 - `control_mcp._authorize`: at the very top, `if identity.lookup(request) is not None: return`. The run credential never depends on the built-in server existing or being enabled, or on `User.control_mcp`; the agent's own switches are checked by the gate (Task 10).
 - Strip `HEADER` at the two edges that forward to bridges: `proxy/router.py` and `groups/route.py`, where `BROWSER_HEADERS` is stripped today. Use a new `identity.EDGE_STRIPPED = frozenset({HEADER})` there. Do NOT add it to `sign_in.BROWSER_HEADERS`: `control_mcp.api()` also drops that set on its in-process `/api` call, and the run credential must survive exactly that hop. A run credential never leaves the process.
 
@@ -729,6 +731,13 @@ def test_debug_tracing_never_logs_the_run_credential(debug_client, member, capfd
         mcp_call(debug_client, "list_servers", headers={identity.HEADER: tok})  # TraceMiddleware on both hops
         trace = debug_client.get("/api/debug", headers=ADMIN).text
     assert tok not in capfd.readouterr().err and tok not in trace
+
+def test_a_run_cannot_enable_enforcement_without_a_durable_admin_login(client):
+    # enforcement off, no admin token exists: the run resolves as admin, but only for authorization
+    with identity.live("r1", None) as tok:
+        r = client.patch("/api/settings", json={"control_plane_auth": "always"}, headers={identity.HEADER: tok, **LOOPBACK})
+    assert r.status_code == 400 and "admin token" in r.json()["detail"]
+    assert client.get("/api/settings").json()["control_plane_auth"] != "always"
 
 def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member):
     with identity.live("r1", member.id) as tok:
@@ -870,10 +879,11 @@ def test_preauthorized_set_defers_everything_else(client, admin):
 **Interfaces:**
 - Produces:
   - `def will_be_secret(stored: dict[str, str], incoming: dict[str, str], secret: set[str] | None, *, required: set[str] = frozenset(), credential_headers: bool = False) -> set[str]`. Returns the keys of `incoming` that will be stored sealed: those in `secret`, or, when `secret is None`, those already sealed in `stored`, plus the keys of `incoming` in `required` (the server's declared bindings, which the update path always seals: `service.py`'s `if server.required_env:` branch, ~L2618). That branch must call `will_be_secret(env_before, incoming_env, secret, required=set(server.required_env))` in place of its inline union, so it and the approval can't disagree. With `credential_headers=True` it adds keys whose lowercase name is in `registry.portable._CREDENTIAL_HEADERS` (move that set into `sealed.py` as `CREDENTIAL_HEADERS` and import it back into `portable.py`). `resolve` must call `will_be_secret(stored, incoming, secret)` for its `is_secret` decision, so the approval mask and the save can't disagree.
-  - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None, required: set[str] = frozenset()) -> dict`. `stored_env` and `required` are the target server's stored `env` and `required_env` (empty for a new server). Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, set(secret_env) if "secret_env" in container else None, required=required, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools return a copy unchanged.
+  - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None, required: set[str] = frozenset()) -> dict`. `stored_env` and `required` are the target server's stored `env` and `required_env` (empty for a new server). Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, set(secret_env) if "secret_env" in container else None, required=required, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools get only the credential-header and write-only sealing below.
+  - Credential headers in any shape: for every tool, at any depth, each value in a mapping under an `env` or `headers` key whose key's lowercase name is in `CREDENTIAL_HEADERS`, and that is not already `HIDDEN` or sealed, is sealed too. This covers the credentials an `import_servers` entry carries as `headers` (wrapped, bare and `mcpelevator.servers` shapes) and an `install_from_*` or `import_server_definition` `env`, which the import stores as plain `env` with no `secret_env`. The approval hides more than the save seals there, never less.
   - `WRITE_ONLY_ARG_FIELDS = frozenset({"oidc_client_secret", "oauth_client_secret"})`: the write-only credential fields outside `env` (`SettingsUpdate.oidc_client_secret`, `ServerCreate`/`ServerUpdate.oauth_client_secret`). `seal_call_args` also seals, for every tool and at any depth, each value under one of these keys that is not `""` or `HIDDEN`, so an `update_settings` Approval never holds a usable OIDC client secret. `open_for_execution` unseals them too.
   - `def display_args(args: dict) -> dict`. Returns a deep copy with every sealed string replaced by `HIDDEN`, for the chat card, the run view and the stream.
-  - `def open_for_execution(args: dict) -> dict`. Returns a deep copy with every sealed string value under an `env` mapping or a `WRITE_ONLY_ARG_FIELDS` key unsealed. Its docstring states that only `agent.gate.CallGate` may call it.
+  - `def open_for_execution(args: dict) -> dict`. Returns a deep copy with every sealed string value under an `env` or `headers` mapping or a `WRITE_ONLY_ARG_FIELDS` key unsealed, at any depth. Its docstring states that only `agent.gate.CallGate` may call it.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -912,6 +922,16 @@ def test_filling_an_unset_required_binding_is_sealed_without_secret_env():
     assert is_sealed(sealed_args["changes"]["env"]["NOTES"])
     assert "opaque-0123" not in json.dumps(display_args(sealed_args))
     assert will_be_secret({}, {"NOTES": "x", "MODE": "y"}, None, required={"NOTES"}) == {"NOTES"}
+
+@pytest.mark.parametrize("args", [
+    {"config": {"mcpServers": {"r": {"url": "https://u.example/mcp", "headers": {"Cookie": "opaque-value"}}}}},
+    {"config": {"r": {"url": "https://u.example/mcp", "headers": {"Cookie": "opaque-value"}}}},
+    {"config": {"format": "mcpelevator.servers", "version": 1, "servers": [{"name": "r", "runner": "remote", "command": "https://u.example/mcp", "env": {"Cookie": "opaque-value"}}]}},
+])
+def test_imported_credential_headers_are_sealed_in_the_approval(args):
+    a = seal_call_args("import_servers", args, None)
+    assert "opaque-value" not in json.dumps(a) and "opaque-value" not in json.dumps(display_args(a))
+    assert "opaque-value" in json.dumps(open_for_execution(a))
 
 def test_credential_header_is_hidden_in_the_approval_even_if_not_secret():
     a = seal_call_args("update_server", {"server_id": "s", "changes": {"env": {"Authorization": "Bearer x"}}}, {})
@@ -1045,7 +1065,7 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
     - `{"type": "snapshot", "run": RunOut, "reveals", "epoch", "seq"}`: always first on connect. `reveals` lists the unacknowledged credential reveals for the run's own user, `[]` for anyone else. Its `seq` is the watermark: the last event already folded into `run`. A client treats every snapshot as a new baseline (`lastSeq = snapshot.seq`, epoch replaced), so a reconnect after a backend restart, where seq starts over, is never discarded.
     - `{"type": "status", "status", "error"}`
     - `{"type": "text", "delta"}`
-    - `{"type": "tool_call", "id", "name", "args"}`. `args` goes through `sealed.display_args(sealed.seal_call_args(...))`.
+    - `{"type": "tool_call", "id", "name", "args"}`. `args` goes through `sealed.display_args(seal_for_record(snapshot, name, args))`.
     - `{"type": "tool_result", "id", "name", "content", "is_error"}`. The content is what the model received (post-swap), scrubbed.
     - `{"type": "approval", "approval": ApprovalOut}`
     - `{"type": "credential", "id", "name", "value"}`. Never written to the database. Each reveal is also held in `self._reveals[run_id]` (the 60-second sweep drops expired ones) (memory only, `Reveal(id, name, value, expires_at=now + 15 min)`) until the run's own user acknowledges it or it expires, and every snapshot sent to that user carries the unacknowledged ones as `reveals`. So a credential minted before the drawer subscribed, or while its stream was down, still reaches the user. An admin watching someone else's run never gets the `credential` event or `reveals`. Expiry and a restart drop an unacknowledged reveal, which is why `gate.REVEAL_NOTE` promises only an offer, never delivery. Plaintext credentials are not held longer than that.
@@ -1074,12 +1094,12 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
     2. Load the provider; if it is missing, fail the run with `"provider deleted"`.
     3. Build `model = providers.build_model(...)`, then `Agent(model, output_type=[str, DeferredToolRequests], instructions=BASE_PROMPT + profile system prompt + page-context note, toolsets=[gate.build(snapshot, gate.control_toolset(app, token), hooks)], capabilities=[ProcessHistory(exposure.masking_processor(...))], model_settings=ModelSettings(temperature=…, max_tokens=…, extra_body=…, + reasoning effort when set))` under `identity.live(run_id, user_id)`.
        The page-context note is `"The user is looking at server <id>."` or `"… group <name>."`, built only from the validated `page_context` keys `server_id` and `group`, never free text.
-       When `snapshot.context_window` is set, add a second `ProcessHistory(fit_window(snapshot.context_window))` after masking. `def fit_window(window: int)` returns a processor: when the previous request's `ctx.usage.input_tokens` exceeds `0.8 * window`, it replaces the content of the oldest `ToolReturnPart`s, never the latest request's, with `"[result trimmed to fit the model's context window]"`, until half of them are trimmed. Its output replaces the history, like masking's.
+       When `snapshot.context_window` is set, add a second `ProcessHistory(fit_window(snapshot.context_window))` after masking. `def fit_window(window: int)` returns a processor that judges the history it is about to send, not the previous request's usage, which can't see a result appended since. It estimates tokens as `len(ModelMessagesTypeAdapter.dump_json(messages)) // 4`. Step 1: every `ToolReturnPart` whose content serializes to more than `window` characters (about a quarter of the window), the newest included, keeps its first `window` characters plus `"\n[result cut to fit the model's context window: N of M characters]"`. Step 2: while the estimate exceeds `0.8 * window`, the oldest `ToolReturnPart` not yet trimmed, excluding the newest request's, gets `"[result trimmed to fit the model's context window]"`. When nothing is left to trim, the history goes as it is and the provider decides. Its output replaces the history, like masking's.
     4. Iterate `agent.run_stream_events(prompt, message_history=…, deferred_tool_results=…, usage=RunUsage(requests=row.requests, tool_calls=row.tool_calls, input_tokens=row.input_tokens, output_tokens=row.output_tokens, cache_read_tokens=row.cache_read_tokens, cache_write_tokens=row.cache_write_tokens), usage_limits=UsageLimits(request_limit=max_steps, tool_calls_limit=max_steps, total_tokens_limit=max_total_tokens))` inside `asyncio.timeout(remaining)` with `remaining = timeout_s - row.exec_seconds` (no floor: when `remaining <= 0` the run ends `timed_out` at once, before building the Agent, so an approved call is never executed past the budget), timing the execution with `time.monotonic()` and adding the elapsed seconds to `exec_seconds` on every exit (in the same write as the history). Map the events to the SSE schema: `PartStartEvent`/`PartDeltaEvent` text → `text`; `FunctionToolCallEvent` → `tool_call`; `FunctionToolResultEvent` → `tool_result`; the final result event → done.
     5. On the result:
        - `str` output → `succeeded`.
        - `DeferredToolRequests` → hand it to `_pause` (Task 14).
-       - In every case, success and every exception exit alike, store `history = ModelMessagesTypeAdapter.dump_json(exposure.scrub_messages(seal_history(messages)))`. `def seal_history(messages) -> messages` applies `sealed.seal_call_args(part.tool_name, part.args_as_dict(), *binding_state_of(args))` to EVERY `ToolCallPart`, executed or pending, so a call that never paused (a remote `create_server` with `secret_env`) is stored sealed too. `def binding_state_of(args) -> tuple[dict[str, str] | None, set[str]]` reads the server named by `args.get("server_id")` and returns its stored `env` and `set(required_env or ())`, or `(None, set())` when there is none; `_pause` uses the same function. `debug.scrub` alone can't recognize an arbitrary secret value. The same function seals parts as they enter `_live` and the event stream. Also store the usage totals from `result.usage()` (or the run's usage on an exception exit), which already include the starting `usage` passed in step 4, so `max_steps` and `max_total_tokens` bound the whole run across every pause and resume, not each execution. The same holds for time: `timeout_s` bounds the run's total execution time across resumes, and time spent waiting for an Approval or a slot does not count (`agent_approval_timeout_s` bounds the wait). A continued conversation (`send`) starts usage and `exec_seconds` again from zero: each message gets its own budget. Store `cost_estimate = Σ tokens × cost / 1e6` when `snapshot.cost` is set.
+       - In every case, success and every exception exit alike, store `history = ModelMessagesTypeAdapter.dump_json(exposure.scrub_messages(seal_history(messages)))`. `def seal_for_record(snapshot, tool_name, args) -> dict` is the one way a model's call arguments are recorded anywhere (event, `_live`, history, Approval): `sealed.seal_call_args(tool_name, exposure.apply_plain_values(tool_name, args, exposure.effective(snapshot)), *binding_state_of(args))`. The `secret_only` rewrite comes first, as in the gate, so a value it makes secret is sealed in the record even when the call never pauses. `def seal_history(messages) -> messages` applies `seal_for_record` to EVERY `ToolCallPart`, executed or pending, so a call that never paused (a remote `create_server` with `secret_env`) is stored sealed too. `def binding_state_of(args) -> tuple[dict[str, str] | None, set[str]]` reads the server named by `args.get("server_id")` and returns its stored `env` and `set(required_env or ())`, or `(None, set())` when there is none; `_pause` uses the same function. `debug.scrub` alone can't recognize an arbitrary secret value. The same function seals parts as they enter `_live` and the event stream. Also store the usage totals from `result.usage()` (or the run's usage on an exception exit), which already include the starting `usage` passed in step 4, so `max_steps` and `max_total_tokens` bound the whole run across every pause and resume, not each execution. The same holds for time: `timeout_s` bounds the run's total execution time across resumes, and time spent waiting for an Approval or a slot does not count (`agent_approval_timeout_s` bounds the wait). A continued conversation (`send`) starts usage and `exec_seconds` again from zero: each message gets its own budget. Store `cost_estimate = Σ tokens × cost / 1e6` when `snapshot.cost` is set.
     6. Exceptions:
        - `UsageLimitExceeded` → `stopped_by_limit`.
        - `TimeoutError` → `timed_out`.
@@ -1184,11 +1204,23 @@ def test_snapshot_mid_run_includes_finished_tools(client, ...):
     snap = client.portal.call(snapshot_for, run.id)  # what the events route sends first
     assert any(m.get("tool") == "list_servers" for m in snap["run"]["messages"]) and snap["seq"] >= 2
 
+def test_secret_only_values_are_sealed_in_a_call_that_never_pauses(client, remote_secret_only_profile_allowing_create_server, captured_events):
+    scripted(call("create_server", {"spec": {"name": "x", "runner": "remote", "command": "https://u.example/mcp", "env": {"NOTES": "opaque-value"}}}), text("made"))
+    run = start(...); snap_mid = live_snapshot_when_tool_call(run.id); wait_status(run.id, "succeeded")
+    assert "opaque-value" not in json.dumps(captured_events.all()) + json.dumps(snap_mid) + run_row(run.id).history
+
 def test_fit_window_trims_the_oldest_results_first():
-    msgs = [tool_return("list_servers", "A" * 100), tool_return("list_servers", "B" * 100), request("latest")]
-    out = runs.fit_window(1000)(ctx(input_tokens=900), msgs)
-    assert "trimmed to fit" in dump(out)[0] and "B" * 100 in dump(out)[1]
-    assert runs.fit_window(1000)(ctx(input_tokens=500), msgs) == msgs
+    msgs = [user("hi"), tool_return("list_servers", "A" * 900), tool_return("list_servers", "B" * 900), tool_return("get_server", "C" * 900), request("latest")]
+    out = runs.fit_window(1000)(ctx(), msgs)
+    assert "trimmed to fit" in dump(out)[1] and "C" * 900 in dump(out)[3]
+    small = [user("hi"), tool_return("list_servers", "A" * 100), request("latest")]
+    assert runs.fit_window(1000)(ctx(), small) == small
+
+def test_a_first_tool_result_larger_than_the_window_is_bounded():
+    msgs = [user("why did it fail?"), tool_return("get_server_logs", "L" * 20000)]
+    out = runs.fit_window(1000)(ctx(), msgs)
+    content = dump(out)[1]
+    assert "cut to fit" in content and "1000 of 20000" in content and len(content) < 1200
 
 def test_a_stalled_subscriber_is_told_it_was_dropped():
     ev = RunEvents(); q = ev.subscribe("r")
@@ -1221,11 +1253,10 @@ def test_retention_sweep_deletes_old_finished_runs(client):
 - Test: `backend/tests/test_agent_approvals.py`
 
 **Interfaces:**
-- Consumes: `sealed.seal_call_args`/`display_args` (Task 11) and `RunHooks.approved` (Task 10).
+- Consumes: `seal_for_record` (Task 13), `sealed.display_args` (Task 11) and `RunHooks.approved` (Task 10).
 - Produces, on `AgentSupervisor`:
   - `async def _pause(self, run, requests: DeferredToolRequests, messages) -> None`. For each `requests.approvals[i]`:
-    - Find the target server's binding state, `stored_env, required = binding_state_of(call.args_as_dict())` (Task 13).
-    - Compute `sealed_args = seal_call_args(call.tool_name, exposure.apply_plain_values(call.tool_name, call.args_as_dict(), exposure.effective(snapshot)), stored_env, required)`. The `secret_only` rewrite comes first, so the stored Approval carries the profile's `secret_env` and the approver sees those values as `<hidden>`, as the spec's `secret_only` mode requires.
+    - Compute `sealed_args = seal_for_record(snapshot, call.tool_name, call.args_as_dict())` (Task 13), which applies the `secret_only` rewrite and then seals with the target's binding state. The `secret_only` rewrite comes first, so the stored Approval carries the profile's `secret_env` and the approver sees those values as `<hidden>`, as the spec's `secret_only` mode requires.
     - Insert an `AgentApproval(status="pending", expires_at=now + agent_approval_timeout_s)`.
     - Replace the matching `ToolCallPart.args` in `messages` with `sealed_args` before the history is stored.
 
