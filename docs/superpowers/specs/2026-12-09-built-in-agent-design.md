@@ -225,20 +225,22 @@ downloaded until an admin asks.
 **Two parts.** The *engine* is llama.cpp's prebuilt CPU `llama-server` (OpenAI-compatible,
 tool calling with `--jinja`). The *model* is one GGUF file.
 
-**The model registry** is a separate public repository (working name
-`mcpelevator/model-registry`) holding one `registry.json`, so the choice of models changes
+**The model registry** is a separate public repository,
+[`mcpelevator/model-registry`](https://github.com/mcpelevator/model-registry), holding one `registry.json`, so the choice of models changes
 without an mcpelevator release and no model list lives in this codebase. Each entry has: id,
 display name, one-line "good for" text, download URL (a Hugging Face `resolve` URL or a path
 relative to the registry), size in bytes, SHA-256, quantization, context length, minimum free
-RAM, license name and URL, an optional chat template (Jinja text), the minimum engine build,
-and the date the registry's CI last verified it. The document has a `schema_version`;
+RAM, license name and URL, an optional chat template (Jinja text), whether to turn the
+model's thinking off (sent per request as `chat_template_kwargs`), the minimum engine build,
+and when and on which engine build the registry's CI last verified it. The document has a `schema_version`;
 mcpelevator refuses a version it doesn't know.
 
 - **Data only, never a command line.** An entry has no free-form `llama-server` arguments.
   mcpelevator builds the whole argv itself from typed fields: the context length (capped by
   the instance setting), the chat template (written by mcpelevator to a file it names and
   passed with `--jinja --chat-template-file`), and its own loopback host, port, API key,
-  thread cap and model path. No entry field can name a host, port, key or file path, so a
+  thread cap and model path. The API key is hex, so it can never start with `-` and be read
+  as a flag. No entry field can name a host, port, key or file path, so a
   registry can't expose the server, change its key, or make it read or write elsewhere. A
   setting a future model needs becomes a new typed field and a schema version, not argv.
   Download URLs must be `https`; text fields are shown as plain text, never as HTML.
@@ -249,12 +251,15 @@ mcpelevator refuses a version it doesn't know.
 - **Verified by CI.** The registry repo's CI checks the schema, downloads every file, checks
   size and hash, then starts the pinned engine with each model and runs a small tool-calling
   check (pick the right tool from several, pass well-formed arguments, answer without a tool
-  when none fits). An entry that fails is not published. "Capable of tool calling" is a
-  tested fact, not a claim.
+  when none fits, act on a tool's result), on x64 and arm64. The build step publishes only
+  entries with a passing report and stamps each with when and on which engine build it
+  passed. "Capable of tool calling" is a tested fact, not a claim. The registry's CI pins its
+  own engine (`engine.json`); it and mcpelevator's pin move together.
 - **Overridable.** Settings carry the registry URL and public key, so a fork, a company mirror
   or an air-gapped copy (with files served relative to it) works the same way.
 - **No rollback, no freeze.** The signed document carries a `sequence` that every published
-  version increases, and an `expires_at` (the registry's CI re-signs well before it).
+  version increases, and an `expires_at` (90 days after the build; the maintainer re-signs,
+  and the registry's weekly CI run fails three weeks ahead as the reminder).
   mcpelevator refuses a registry whose sequence is lower than the cached copy's, so a
   replayed older file can't bring back a withdrawn entry, and the cached copy is only ever
   replaced by a newer verified one. Past `expires_at` (a blocked or stale fetch), nothing new
@@ -615,8 +620,7 @@ control MCP docs" convention.
 - Whether agent configuration is also exposed as control MCP tools (see above).
 - ADR: record "agent runs act as a user through the existing `/api` + `policy` path" and
   "triggers read the lifecycle journal" as `docs/adr/0006-*.md`.
-- Which models the registry starts with (small instruct models with tool-calling templates,
-  e.g. in the 1.5–4B range at 4-bit; chosen by the registry CI's results, not here), and the
-  registry CI's exact tool-calling check.
+- Which models stay in the registry. It starts with Qwen3 1.7B (Q8_0) and Qwen3 4B (Q4_K_M),
+  both Apache-2.0, pending their first CI check against the pinned engine.
 - Whether the pinned engine's prebuilt Linux assets run on the image's base (glibc, shared
   libraries in the archive) for both amd64 and arm64, and the fallback when one doesn't.
