@@ -230,9 +230,18 @@ tool calling with `--jinja`). The *model* is one GGUF file.
 without an mcpelevator release and no model list lives in this codebase. Each entry has: id,
 display name, one-line "good for" text, download URL (a Hugging Face `resolve` URL or a path
 relative to the registry), size in bytes, SHA-256, quantization, context length, minimum free
-RAM, license name and URL, the `llama-server` arguments it needs (e.g. chat template), the
-minimum engine build, and the date the registry's CI last verified it. The document has a
-`schema_version`; mcpelevator refuses a version it doesn't know.
+RAM, license name and URL, an optional chat template (Jinja text), the minimum engine build,
+and the date the registry's CI last verified it. The document has a `schema_version`;
+mcpelevator refuses a version it doesn't know.
+
+- **Data only, never a command line.** An entry has no free-form `llama-server` arguments.
+  mcpelevator builds the whole argv itself from typed fields: the context length (capped by
+  the instance setting), the chat template (written by mcpelevator to a file it names and
+  passed with `--jinja --chat-template-file`), and its own loopback host, port, API key,
+  thread cap and model path. No entry field can name a host, port, key or file path, so a
+  registry can't expose the server, change its key, or make it read or write elsewhere. A
+  setting a future model needs becomes a new typed field and a schema version, not argv.
+  Download URLs must be `https`; text fields are shown as plain text, never as HTML.
 
 - **Signed.** The registry publishes `registry.json.sig`, an Ed25519 signature made with a
   key held by the maintainer, not by CI. mcpelevator embeds the public key and refuses an
@@ -568,7 +577,8 @@ control MCP docs" convention.
 - Chat confirmations are Approvals, so they survive a closed drawer.
 - Enforcement off: runs act as the local admin, matching the rest of the control plane.
 - 30-day default run retention.
-- Local model: llama.cpp `llama-server` as the engine, pinned in code; a signed registry
+- Local model: llama.cpp `llama-server` as the engine, pinned in code; argv built only by
+  mcpelevator from typed registry fields; a signed registry
   (maintainer-held Ed25519 key) verified by its own CI; loopback with a per-process key,
   start on demand, 10-minute idle stop, thread cap and `nice`, one request at a time.
 
