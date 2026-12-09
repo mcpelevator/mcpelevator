@@ -165,11 +165,23 @@ Its **tool policy**:
   `read` (`_READ`), `add` (`_ADD`), `write` (`_WRITE`), `destructive` (`_DESTRUCTIVE`). A
   profile at `add` can use read and add tools only.
 - **Allow / deny lists** by tool name, applied after the tier (deny wins).
+- **One exhaustive tool classification.** The agent gate keys off a single table in the
+  agent package with an entry for EVERY control MCP tool: its tier, and three flags that the
+  annotations can't express: *writes launch config* (host-code, below), *invokes a hosted
+  tool* (`call_server_tool`, health-check edits, below), and *changes privilege* (settings,
+  users, tokens, credentials, identity links). A test fails CI when a tool registered on the
+  control MCP has no entry (like `test_create_server_names_every_runner`), so a new tool can't
+  slip past the gate by being missing from a name list. Privilege-changing tools are in the
+  default confirm set, and the agent's own configuration is never editable by its runs.
 - **Host-code calls**: calls that make the host execute something are classified apart from
   their annotation tier, because they are where prompt injection from a catalog entry or a
-  README would land: `create_server`, `update_server`, `clone_server`, `import_servers`,
-  `install_from_catalog` and `install_from_repository` when the call creates a local-runner
-  or `docker` server, or changes any field of one that is NOT on a named safe list. The safe
+  README would land. Every tool flagged *writes launch config* (today: `create_server`,
+  `update_server`, `clone_server`, `import_servers`, `import_server_definition`,
+  `commit_blueprint`, `install_from_catalog`, `install_from_repository`) is host-code when the
+  call creates a local-runner or `docker` server, or changes any field of one that is NOT on a
+  named safe list. Creating a server disabled doesn't make it safe (import-then-enable would
+  bypass the gate), so the classification is on the write itself. A test covers
+  `import_server_definition` followed by `enable_server`. The safe
   list is an allowlist of fields that cannot make the host run anything (name, slug,
   `disabled_tools`, `tool_overrides`, idle timeout, auth provider, exposure, timeouts...);
   everything else, including `command`, `args`,
