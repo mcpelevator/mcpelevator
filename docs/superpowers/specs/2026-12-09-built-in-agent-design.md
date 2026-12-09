@@ -292,11 +292,22 @@ context.
 When the agent switch is turned on (or first enabled), its cursor starts at the journal's head:
 it does not replay history it was off for.
 
-**Storm control:** per-trigger cooldown (default 10 minutes) per server, at most one active
-run per trigger per server, and the global concurrency cap. Events caused by an agent run's
-own actions still go into the journal; the cooldown stops a trigger re-firing on its own
-restart. Events that arrive during a cooldown are coalesced into a count passed to the next
-run.
+**Storm control.** A cooldown only spaces runs out, so it can't bound them alone. Three layers:
+
+- *Cooldown* (default 10 minutes) per trigger per server, and at most one active run per
+  trigger per server. Events arriving during a cooldown are coalesced into a count passed to
+  the next run.
+- *Run budget*: a hard cap per trigger per window (defaults 6 per hour and 24 per day). When it
+  is exhausted the trigger **pauses itself**, which shows in Activity and the agent webhook as
+  "trigger paused: budget exhausted", and stays paused until a person resumes it.
+- *No self-triggering*: events caused by a run's own actions are attributed to that run and
+  never fire the trigger that started it. Config/access events recorded through `/api` under a
+  run's credential carry the run id. A server restart or start requested by a run records the
+  server's activation generation, and the transitions of that generation are attributed to the
+  run. The mechanism is the builder's, but the rule and a test for it (a trigger on `failed`
+  whose run restarts the server into another failure doesn't fire again) are required.
+
+The global cap on concurrent runs still applies on top.
 
 **Pre-authorized tool set:** a subset of the profile's allowed tools that the trigger's runs
 may call without asking. A call inside the profile's policy but outside this set pauses the
@@ -388,7 +399,8 @@ control MCP docs" convention.
 - Tier ceiling from the existing tool annotations; destructive tools need confirmation by
   default.
 - Profile snapshot per run; `running` runs fail on restart, paused runs survive.
-- Triggers built on the lifecycle journal with their own cursor; 10-minute default cooldown.
+- Triggers built on the lifecycle journal with their own cursor; 10-minute default cooldown,
+  a 6/hour and 24/day run budget that pauses the trigger, and no self-triggering.
 - Approvals: run's user or any admin; 24-hour default expiry treated as Deny; notified through
   the chat badge, the Activity feed and an optional separate agent webhook (the lifecycle
   webhook contract is unchanged).
