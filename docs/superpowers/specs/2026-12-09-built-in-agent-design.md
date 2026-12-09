@@ -64,7 +64,9 @@ runs without asking; anything outside it pauses for approval instead of failing.
   allowed. The agent adds no parallel rule set for the control plane; its own extra limits
   (tiers, allow/deny, confirmations) are enforced in one agent-side gate.
 - Secrets follow `sealed.py`: provider API keys are sealed, masked as `<hidden>`, `<hidden>`
-  sent back keeps them, and they are decrypted in exactly one place (the provider client).
+  sent back keeps them, and they are decrypted only in the provider client. Sealed server
+  values are decrypted only in `runners.build_spec` and in `sealed.open_for_execution`, which
+  only the approval executor calls (see Approvals).
 - Debug mode logs pass through `debug.scrub`; never log a usable credential.
 - Svelte 5 runes; shared components rather than per-page copies; UI copy uses `GLOSSARY.md`
   terms (add **Agent**, **Agent profile**, **Agent run**, **Agent trigger**, **Provider**,
