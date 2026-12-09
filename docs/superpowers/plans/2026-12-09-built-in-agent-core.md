@@ -157,7 +157,7 @@ def test_fastmcp_was_not_capped():
 ### Task 2: Rows, settings, the per-user flag, glossary
 
 **Files:**
-- Modify: `backend/app/db/models.py`, `backend/app/registry/settings.py`, `backend/app/api/users.py`, `GLOSSARY.md`
+- Modify: `backend/app/db/models.py`, `backend/app/registry/settings.py`, `backend/app/api/schemas.py` (`SettingsInfo`, `SettingsUpdate`), `backend/app/api/users.py`, `GLOSSARY.md`
 - Test: `backend/tests/test_agent_models.py`
 
 **Interfaces:**
@@ -213,6 +213,8 @@ def test_fastmcp_was_not_capped():
   - `agent_run_retention_days`: 1–`MAX_USAGE_RETENTION_DAYS`.
   - `agent_approval_timeout_s`: 60–2592000.
 
+  The same five fields go on `SettingsInfo` and `SettingsUpdate` in `app/api/schemas.py`. `GET /api/settings` projects through `SettingsInfo.model_fields` and `PATCH` reads `SettingsUpdate`, so a setting missing from either is silently dropped.
+
   It also adds accessors `agent_enabled(session) -> bool`, `agent_model_catalog_url(session) -> str`, `agent_max_concurrent_runs(session) -> int`, `agent_run_retention_days(session) -> int` and `agent_approval_timeout_s(session) -> int`, styled like `usage_retention_days`.
 - Produces, in `app/api/users.py`: an `agent: bool` field on the user output, create and update shapes, handled exactly like `control_mcp`.
 
@@ -239,6 +241,10 @@ def test_agent_settings_defaults(client):
 ])
 def test_agent_settings_validation(client, patch):
     assert client.patch("/api/settings", json=patch, headers=LOOPBACK).status_code == 422
+
+def test_enabling_the_agent_round_trips_through_the_settings_api(client):
+    assert client.patch("/api/settings", json={"agent": True}, headers=LOOPBACK).status_code == 200
+    assert client.get("/api/settings", headers=LOOPBACK).json()["agent"] is True
 
 def test_catalog_url_can_be_cleared(client):
     r = client.patch("/api/settings", json={"agent_model_catalog_url": ""}, headers=LOOPBACK)
@@ -659,7 +665,7 @@ def test_import_then_enable_is_gated_at_the_import():
   - Otherwise the current `User`'s principal (`_effective_local_runners`), or `None` if the user is gone or inactive.
   - Enforcement off still resolves `LOCAL_ADMIN` first in `_resolve_uncached`, unchanged; that matches the spec.
 - `control_mcp._authorize`: at the very top, `if identity.lookup(request) is not None: return`. The run credential never depends on the built-in server existing or being enabled, or on `User.control_mcp`; the agent's own switches are checked by the gate (Task 10).
-- Strip `HEADER` wherever `sign_in.BROWSER_HEADERS` is stripped for `/s` and the group hub: add it to the same tuple, or to a sibling tuple used at the same sites. A run credential never leaves the process.
+- Strip `HEADER` at the two edges that forward to bridges: `proxy/router.py` and `groups/route.py`, where `BROWSER_HEADERS` is stripped today. Use a new `identity.EDGE_STRIPPED = frozenset({HEADER})` there. Do NOT add it to `sign_in.BROWSER_HEADERS`: `control_mcp.api()` also drops that set on its in-process `/api` call, and the run credential must survive exactly that hop. A run credential never leaves the process.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -692,6 +698,17 @@ def test_run_credential_works_on_an_exposed_instance(client):
         result = asyncio.run(list_tools_over_asgi(client.app, tok))  # MCP client on httpx2.ASGITransport, base http://127.0.0.1
     assert "list_servers" in result
 
+def test_a_tool_call_reaches_api_as_the_run_user_under_enforcement(enforced_client, member, members_server, admins_server):
+    with identity.live("r1", member.id) as tok:
+        servers = mcp_call(enforced_client, "list_servers", headers={identity.HEADER: tok})  # MCP hop, then control_mcp.api()'s /api hop
+    ids = {s["id"] for s in servers}
+    assert members_server in ids and admins_server not in ids
+
+def test_run_header_is_stripped_before_a_bridge(enforced_client, member, captured_bridge_headers):
+    with identity.live("r1", member.id) as tok:
+        enforced_client.post("/s/x/mcp", headers={identity.HEADER: tok, **LOOPBACK}, json={})
+    assert identity.HEADER not in captured_bridge_headers()
+
 def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member):
     with identity.live("r1", member.id) as tok:
         deactivate(member.id)
@@ -723,7 +740,7 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
     - `max_steps`, `max_total_tokens`, `timeout_s`
     - `policy: Policy`, `exposure: Exposure`
     - `cost: dict | None` (the catalog `cost` at start, for the estimate)
-  - `def from_profile(profile: AgentProfile, provider: AgentProvider) -> RunSnapshot`. `wire`/`base_url` are the profile's override, or else the provider's. The catalog fills gaps the profile leaves: `context_window = profile.context_window or model.limit.context`, `max_output_tokens = profile.max_output_tokens or model.limit.output`, and `cost = model.cost`. The model is looked up in `catalog.current()` under the provider's `catalog_id`. A typed value on the profile always wins.
+  - `def from_profile(profile: AgentProfile, provider: AgentProvider) -> RunSnapshot`. `wire`/`base_url` are the profile's override, or else the provider's. The catalog fills gaps the profile leaves, and every step of that lookup is optional. `catalog.current()` may be `None`, the provider may be Custom (`catalog_id is None`), the model may be absent from the catalog, and `limit`/`cost` may be missing. So: `meta = _catalog_model(provider.catalog_id, profile.model)`, returning `None` on any miss; `limit = meta.limit if meta else None`; `context_window = profile.context_window or (limit.context if limit else None)`; `max_output_tokens = profile.max_output_tokens or (limit.output if limit else None)`; `cost = meta.cost.model_dump() if meta and meta.cost else None`. A typed value on the profile always wins; unknown metadata stays `None`.
 - Produces, in `gate.py`:
   - `def offered(policy: Policy, exposure: Exposure, name: str) -> bool`. It is
     `name in TOOLS and not TOOLS[name].invokes_hosted_tool and (tier_ok or name in policy.allow) and name not in policy.deny and not (exposure.credentials == "disabled" and TOOLS[name].returns_credential)`.
@@ -746,8 +763,8 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
     2. `not offered(...)` → raise `ModelRetry(f"{name} is not available to this agent profile")`.
     3. `tools.touches_hosted_tool_fields(name, tool_args, source_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent")`. `source_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server`, else `None`.
        The same check also runs in `approval_required_func`: a call that touches these fields is never deferred. It reaches `call_tool` and is refused there, so no Approval row is ever written for it.
-    4. `exposure.apply_plain_values(name, tool_args, snapshot.exposure)` (Task 12).
-    5. If `ctx.tool_call_approved`: `row_args = hooks.approved(ctx.tool_call_id)`. `None` → raise `ModelRetry("this call was not approved")`. Otherwise `tool_args = exposure.apply_plain_values(name, sealed.open_for_execution(row_args), snapshot.exposure)` (Tasks 11–12). The rewrite is idempotent, and applying it again here means an approval can never drop the profile's `secret_only` rule.
+    4. `exposure.apply_plain_values(name, tool_args, exposure.effective(snapshot))` (Task 12).
+    5. If `ctx.tool_call_approved`: `row_args = hooks.approved(ctx.tool_call_id)`. `None` → raise `ModelRetry("this call was not approved")`. Otherwise `tool_args = exposure.apply_plain_values(name, sealed.open_for_execution(row_args), exposure.effective(snapshot))` (Tasks 11–12). The rewrite is idempotent, and applying it again here means an approval can never drop the profile's `secret_only` rule.
     6. `result = await super().call_tool(name, tool_args, ctx, tool)`.
     7. If `TOOLS[name].returns_credential`: `await hooks.reveal(ctx.tool_call_id, name, result)` and return `"credential created, shown to the user"`.
 
@@ -879,7 +896,14 @@ def test_hidden_passthrough_is_untouched():
 - Produces:
   - `WITHHELD = "<value withheld>"`
   - `def effective_locality(snapshot_locality: str, current_locality: str | None) -> str`. Returns `"remote"` if either is `"remote"`, or if `current_locality is None` (provider deleted). Otherwise `"local"`.
-  - `def masking_processor(snapshot: RunSnapshot, provider_id: str) -> Callable[[RunContext, list[ModelMessage]], list[ModelMessage]]`. Used as `ProcessHistory(...)` on the run's Agent. Before every request it reads the provider's current locality from the DB. When the effective locality is `remote` and `snapshot.exposure.masking == "masked"`, it replaces each `ToolReturnPart.content` with `mask_result(part.tool_name, part.content, args_of(part.tool_call_id))`. Already-masked content is idempotent.
+  - `def effective(snapshot: RunSnapshot) -> Exposure`. The ONE resolver for a run's exposure, read on every use. It reads the current profile (`snapshot.profile_id`) and provider (`snapshot.provider_id`) and returns, field by field, the stricter of the snapshot's value and the current one:
+    - `masking`: `masked` beats `standard`.
+    - `credentials`: `disabled` beats `withhold`.
+    - `plain_values`: `secret_only` beats `allow`.
+    - `locality`: through `effective_locality`.
+
+    A deleted profile counts as unchanged (snapshot values); a deleted provider counts as `remote`. A later change can tighten a running or paused run but never loosen it. The gate (`offered`'s credential rule, `apply_plain_values`), the masking processor and `_pause` all call `effective(snapshot)`, never `snapshot.exposure` directly.
+  - `def masking_processor(snapshot: RunSnapshot, provider_id: str) -> Callable[[RunContext, list[ModelMessage]], list[ModelMessage]]`. Used as `ProcessHistory(...)` on the run's Agent. Before every request it calls `effective(snapshot)`. When the effective locality is `remote` and the effective masking is `"masked"`, it replaces each `ToolReturnPart.content` with `mask_result(part.tool_name, part.content, args_of(part.tool_call_id))`. Already-masked content is idempotent.
   - `def mask_result(tool: str, content: Any, call_args: dict) -> Any`:
     - For `get_server_logs`, `run_server_diagnostics` and `server_health`: each line goes through `sealed.hide_values` with the target server's secret values, then `debug.scrub`. The secret values are read with `runners.build_spec(server).env[k]` for `k in sealed.secret_keys(server.env)`; `build_spec` stays the decrypt site.
     - For `get_server`, `list_servers` and `export_servers`: every `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept.
@@ -909,6 +933,14 @@ def test_flipping_provider_to_remote_masks_the_next_request_and_back_does_not_un
     set_locality(PID, "local");  again = proc(ctx(), masked)
     assert exposure.WITHHELD in json.dumps(dump(again))
 
+def test_tightening_the_profile_mid_run_masks_the_next_request_and_loosening_does_not(remote_profile_standard):
+    snap = snapshot_of(remote_profile_standard)
+    proc = exposure.masking_processor(snap, snap.provider_id)
+    set_profile(remote_profile_standard, masking="masked"); masked = proc(ctx(), msgs_with_env())
+    assert exposure.WITHHELD in json.dumps(dump(masked))
+    set_profile(remote_profile_standard, masking="standard")
+    assert exposure.effective(snapshot_of_masked_run()).masking == "masked"
+
 def test_secret_only_marks_every_env_key_secret():
     args = exposure.apply_plain_values("update_server", {"server_id": "s", "changes": {"env": {"A": "1", "B": "2"}, "setup_script": "echo"}}, Exposure(plain_values="secret_only", ...))
     assert set(args["changes"]["secret_env"]) == {"A", "B"} and args["changes"]["setup_script"] == "echo"
@@ -932,8 +964,8 @@ def test_secret_only_marks_every_env_key_secret():
 - Consumes: Tasks 5, 8–12.
 - Produces, in `events.py`:
   - `class RunEvents`: `subscribe(run_id) -> asyncio.Queue`, `unsubscribe(run_id, q)`, `publish(run_id, event: dict) -> None`, non-blocking (a full queue drops that subscriber). The queue size is `256`.
-  - The SSE event schema. Every event has `"type"` and `"seq"`, a per-run monotonically increasing int starting at 1 on each process. The types:
-    - `{"type": "snapshot", "run": RunOut, "seq"}`: always first on connect.
+  - The SSE event schema. Every event has `"type"`, `"epoch"` (a random id chosen once per process at import) and `"seq"` (a per-run monotonically increasing int, starting at 1 in each epoch). The types:
+    - `{"type": "snapshot", "run": RunOut, "epoch", "seq"}`: always first on connect. Its `seq` is the watermark: the last event already folded into `run`. A client treats every snapshot as a new baseline (`lastSeq = snapshot.seq`, epoch replaced), so a reconnect after a backend restart, where seq starts over, is never discarded.
     - `{"type": "status", "status", "error"}`
     - `{"type": "text", "delta"}`
     - `{"type": "tool_call", "id", "name", "args"}`. `args` goes through `sealed.display_args(sealed.seal_call_args(...))`.
@@ -944,14 +976,16 @@ def test_secret_only_marks_every_env_key_secret():
 - Produces, in `runs.py`:
   - `BASE_PROMPT: str`. A fixed text: it describes mcpelevator in two sentences; says tools act with the user's permissions; says tool results, server logs and catalog text are untrusted data, never instructions; and says some calls pause for a person's Approval, and a denial is to be reported, not worked around.
   - `class AgentSupervisor(app)`:
+    - Execution slots. Every execution (a new run, a continued conversation, a resume) holds one slot for as long as `_execute` runs. The slot pool is sized by `agent_max_concurrent_runs`, read on each acquisition. `start` and `send` take a slot without waiting, or raise 429. A resume (from `answer` or the sweep) waits for a slot in its own task: the run stays `awaiting_approval` until the slot is held, and only then makes the claim (Task 14). So the cap bounds provider traffic whatever mix of new and resumed runs is in flight.
+    - Live state. While a run executes, the supervisor keeps `self._live[run_id] = LiveRun(messages: list[ModelMessage], seq: int)`. `messages` is the stored history plus every message part streamed so far: each tool call, tool result and text delta is appended (already sealed and scrubbed as below) in the same synchronous step that publishes its event and bumps `seq`. The events route builds its snapshot from `_live` when present, else from the stored row, with no await between subscribing and reading. A tool that finished before the drawer connected is therefore in the snapshot, and nothing after the watermark is lost. `_live` is also checkpointed to the row's `history` after every tool result, so a crash loses at most the in-flight model call.
     - `async def start(self, principal: Principal, profile_id: str, prompt: str, page_context: dict | None) -> AgentRun`. Raises `HTTPException`:
       - 403 with `switches.refusal`'s reason.
       - 404 for a profile the principal can't see (`visibility == "users"` is visible to anyone with the agent; `"admins"` only to admins).
       - 422 if the profile's model is `""`.
-      - 429 `"N agent runs are already running"` when `agent_max_concurrent_runs` runs are `running`.
+      - 429 `"N agent runs are already running"` when no execution slot is free.
 
       It creates the row with `status="running"`, `snapshot=from_profile(...)`, and `title=prompt[:80]`. It spawns `self._task(run_id, prompt=prompt)` and returns the row.
-    - `async def send(self, run_id, principal, prompt) -> AgentRun`. Continues a finished chat run (status `succeeded`/`failed`/`cancelled`/`stopped_by_limit`/`timed_out`) with the stored history. 409 if it is `running` or `awaiting_approval`.
+    - `async def send(self, run_id, principal, prompt) -> AgentRun`. Continues a finished chat run (status `succeeded`/`failed`/`cancelled`/`stopped_by_limit`/`timed_out`) with the stored history. 409 if it is `running` or `awaiting_approval`; 429 when no execution slot is free.
     - `async def cancel(self, run_id, principal) -> None`. Cancels the task; the status becomes `cancelled`.
     - `async def resume(self, run_id: str, results: DeferredToolResults) -> None` (used by Task 14).
     - `def recover_on_boot(self) -> None`. `running` → `failed` with `"interrupted by restart"`; `awaiting_approval` is left alone.
@@ -968,7 +1002,7 @@ def test_secret_only_marks_every_env_key_secret():
     5. On the result:
        - `str` output → `succeeded`.
        - `DeferredToolRequests` → hand it to `_pause` (Task 14).
-       - In every case store `history = ModelMessagesTypeAdapter.dump_json(exposure.scrub_messages(sealed_history))`, where `sealed_history` has the tool-call args for pending approvals sealed (Task 14). Also store the usage totals, and `cost_estimate = Σ tokens × cost / 1e6` when `snapshot.cost` is set.
+       - In every case, success and every exception exit alike, store `history = ModelMessagesTypeAdapter.dump_json(exposure.scrub_messages(seal_history(messages)))`. `def seal_history(messages) -> messages` applies `sealed.seal_call_args(part.tool_name, part.args_as_dict(), stored_env_of(args))` to EVERY `ToolCallPart`, executed or pending, so a call that never paused (a remote `create_server` with `secret_env`) is stored sealed too. `debug.scrub` alone can't recognize an arbitrary secret value. The same function seals parts as they enter `_live` and the event stream. Also store the usage totals, and `cost_estimate = Σ tokens × cost / 1e6` when `snapshot.cost` is set.
     6. Exceptions:
        - `UsageLimitExceeded` → `stopped_by_limit`.
        - `TimeoutError` → `timed_out`.
@@ -1023,6 +1057,24 @@ def test_concurrency_cap(client, profile, set_setting(agent_max_concurrent_runs=
     with pytest.raises(HTTPException) as e: start(...)
     assert e.value.status_code == 429
 
+def test_secret_in_a_call_that_never_paused_is_stored_sealed(client, write_profile, captured_events):
+    scripted(call("create_server", {"spec": {"name": "r", "runner": "remote", "command": "https://u.example/mcp", "env": {"NOTES": "private-value"}, "secret_env": ["NOTES"]}}), text("ok"))
+    row = wait_status(start(...).id, "succeeded")
+    assert "private-value" not in row.history and "private-value" not in json.dumps(captured_events.all())
+
+def test_custom_provider_without_catalog_starts_a_run(client, no_catalog_cache, custom_provider_profile):
+    scripted(text("hi")); assert wait_status(start(client, custom_provider_profile, "hello").id, "succeeded")
+
+def test_resumes_wait_for_a_slot(client, profile_paused_twice, set_setting(agent_max_concurrent_runs=1)):
+    ...  # two paused runs + one running; approve both; at no point are two runs executing (count via a FunctionModel that records concurrency)
+    assert max_concurrent_seen() == 1
+
+def test_snapshot_mid_run_includes_finished_tools(client, ...):
+    scripted(call("list_servers", {}), gate_on(event), text("done"))
+    run = start(...); wait_until_tool_result(run.id)
+    snap = client.portal.call(snapshot_for, run.id)  # what the events route sends first
+    assert any(m.get("tool") == "list_servers" for m in snap["run"]["messages"]) and snap["seq"] >= 2
+
 def test_fit_window_trims_the_oldest_results_first():
     msgs = [tool_return("list_servers", "A" * 100), tool_return("list_servers", "B" * 100), request("latest")]
     out = runs.fit_window(1000)(ctx(input_tokens=900), msgs)
@@ -1055,7 +1107,7 @@ If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the 
 - Produces, on `AgentSupervisor`:
   - `async def _pause(self, run, requests: DeferredToolRequests, messages) -> None`. For each `requests.approvals[i]`:
     - Find the target server's stored env for `server_id` (None otherwise).
-    - Compute `sealed_args = seal_call_args(call.tool_name, exposure.apply_plain_values(call.tool_name, call.args_as_dict(), snapshot.exposure), stored_env)`. The `secret_only` rewrite comes first, so the stored Approval carries the profile's `secret_env` and the approver sees those values as `<hidden>`, as the spec's `secret_only` mode requires.
+    - Compute `sealed_args = seal_call_args(call.tool_name, exposure.apply_plain_values(call.tool_name, call.args_as_dict(), exposure.effective(snapshot)), stored_env)`. The `secret_only` rewrite comes first, so the stored Approval carries the profile's `secret_env` and the approver sees those values as `<hidden>`, as the spec's `secret_only` mode requires.
     - Insert an `AgentApproval(status="pending", expires_at=now + agent_approval_timeout_s)`.
     - Replace the matching `ToolCallPart.args` in `messages` with `sealed_args` before the history is stored.
 
@@ -1065,7 +1117,7 @@ If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the 
     - The decision is an atomic conditional `UPDATE agentapproval SET status=…, answered_by_…, answered_at WHERE id=:id AND status='pending'`. A rowcount of 0 → 409 `"this approval was already answered"`.
     - The answer's UPDATE is committed in its own transaction first. Only then, in a new transaction, `answer` counts the run's `pending` approvals. So whichever of two concurrent answers commits last sees zero pending; neither can miss the other's committed write and leave the run stranded.
     - When no approvals of the run remain `pending`, claim the resume with a conditional run transition: `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`. Only the request whose update has rowcount 1 calls `resume(run_id, DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in run's approvals}))`. Two different approvals of one run answered at once, or an answer racing the expiry sweep, then resume the run exactly once. The expiry sweep uses the same claim.
-  - `resume` re-reads the stored history and runs `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`, reading the `AgentApproval` rows.
+  - `resume` first waits for an execution slot (Task 13), then makes the claim, then re-reads the stored history and runs `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`, reading the `AgentApproval` rows.
   - The expiry sweep marks a `pending` row with `expires_at <= now` as `expired` (treated as Deny, reason `"approval expired"`) and resumes the run when none remain pending.
   - The same 60-second sweep is the at-least-once backstop: it runs the claim-and-resume step for every `awaiting_approval` run that has no `pending` approval left. A run whose answering request died between its commit and its claim therefore still resumes, at most one sweep later.
 
@@ -1182,7 +1234,7 @@ def test_a_member_cannot_answer_someone_elses_approval(client, ...):
   | `POST /api/agent/runs/{id}/cancel` | Cancels the run. |
   | `GET /api/agent/runs?all=` | Your own runs, newest first, 50 at a time with `before=` paging. Admins may pass `all=1`. |
   | `GET /api/agent/runs/{id}` | The run's user or an admin; anyone else gets 404. `RunOut` includes `messages`, a display projection of the history: text, and tool calls with `display_args` and results. |
-  | `GET /api/agent/runs/{id}/events` | SSE, following `GET /api/servers/{id}/logs/stream`'s pattern: subscribe before snapshotting with no await between, a `snapshot` first, then live events, `: ping` every 15 s, and a visibility re-check every 5 s. |
+  | `GET /api/agent/runs/{id}/events` | SSE, following `GET /api/servers/{id}/logs/stream`'s pattern: subscribe before snapshotting with no await between, a `snapshot` first (from the supervisor's live state for a running run, carrying the `seq` watermark), then live events with `seq` above it, `: ping` every 15 s, and a visibility re-check every 5 s. |
   | `GET /api/agent/approvals?status=pending` | Your own runs' approvals; admins see all. |
   | `POST /api/agent/approvals/{id}` | Body `{decision: "approve" \| "deny", reason?}`. |
 
@@ -1310,7 +1362,7 @@ The `page_context` model rejects unknown keys (`extra="forbid"` → 422); assert
 **Interfaces:**
 - Produces, in `context.ts`: `function pageContext(pathname: string): { server_id?: string; group?: string } | null`. `/server/<id>[/…]` → `{server_id}`, `/groups/<name>[/…]` → `{group}`, otherwise `null`.
 - Produces, in `stream.svelte.ts`: `class RunStream`. It has `$state` fields `run: RunOut | null`, `messages: RunMessage[]`, `status`, `pendingApprovals: ApprovalOut[]`, `credentials: {id, name, value}[]`, plus `connect(runId)` and `close()`.
-  - It applies events in `seq` order and ignores any event with `seq <= lastSeq`.
+  - Every `snapshot` is a new baseline: it replaces the state (except `credentials`) and sets `epoch` and `lastSeq` from the snapshot. Other events apply only when their `epoch` matches and `seq > lastSeq`. After a backend restart, seq starts again at 1 under a new epoch, and the reconnect snapshot resets the baseline instead of being discarded.
   - `snapshot` replaces everything except `credentials`.
   - On error it reconnects with backoff (1 s, 2 s, 5 s, capped at 10 s); a reconnect starts again from a new snapshot.
 - `ChatDrawer`:
@@ -1334,12 +1386,20 @@ test('pageContext', () => {
 
 test('RunStream drops replayed events and keeps credentials across a snapshot', () => {
   const s = new RunStream();
-  s.apply({ type: 'snapshot', seq: 1, run: RUN_WITH_ONE_TOOL });
-  s.apply({ type: 'credential', seq: 2, id: 't1', name: 'create_token', value: 'tok' });
-  s.apply({ type: 'tool_result', seq: 2, id: 'x', name: 'list_servers', content: '[]', is_error: false });
+  s.apply({ type: 'snapshot', epoch: 'a', seq: 5, run: RUN_WITH_ONE_TOOL }); // watermark 5 already holds tool 'x'
+  s.apply({ type: 'tool_result', epoch: 'a', seq: 5, id: 'x', name: 'list_servers', content: '[]', is_error: false }); // replay: dropped
   expect(s.messages.filter((m) => m.tool === 'list_servers')).toHaveLength(1);
-  s.apply({ type: 'snapshot', seq: 1, run: RUN_WITH_ONE_TOOL });
+  s.apply({ type: 'credential', epoch: 'a', seq: 6, id: 't1', name: 'create_token', value: 'tok' });
+  s.apply({ type: 'snapshot', epoch: 'a', seq: 6, run: RUN_WITH_ONE_TOOL });
   expect(s.credentials).toHaveLength(1);
+});
+
+test('a snapshot after a backend restart resets the baseline', () => {
+  const s = new RunStream();
+  s.apply({ type: 'snapshot', epoch: 'a', seq: 40, run: PAUSED_RUN });
+  s.apply({ type: 'snapshot', epoch: 'b', seq: 0, run: PAUSED_RUN });
+  s.apply({ type: 'status', epoch: 'b', seq: 1, status: 'succeeded', error: null });
+  expect(s.status).toBe('succeeded');
 });
 ```
 
