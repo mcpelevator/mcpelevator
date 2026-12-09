@@ -212,7 +212,10 @@ a sealed API key is sent. So:
   If the override's host differs from the provider's own, an admin must confirm, because the
   provider's key would be sent there.
 - If a later sync changes a base URL or wire format that a row or profile copied, Settings
-  shows "models.dev now says ..." with Accept. Nothing changes until an admin accepts.
+  shows "models.dev now says ..." with Accept. Nothing changes until an admin accepts, and
+  accepting changes only that field. Provider locality is never re-derived by an accept: if
+  the new host would have defaulted to `local` (which turns result masking off), the dialog
+  says so, and locality stays as set unless the admin changes it separately.
 - Catalog text (names, descriptions) is display data. The UI escapes it and it is never
   placed in a prompt.
 - Catalog metadata never grants or removes a permission. It only filters and labels the
@@ -485,9 +488,11 @@ trigger, never loosen them.
 **What reaches the model** — two settings:
 
 - *Provider locality* (per provider): `local` or `remote`, shown next to every provider in
-  Settings and the profile picker so it's clear where a run's data goes. It defaults
-  from the base URL's host: loopback, private (RFC 1918), link-local or `.local` → `local`,
-  anything else `remote`. The admin can change it (a vLLM on another network is `remote`).
+  Settings and the profile picker so it's clear where a run's data goes. It defaults,
+  once, when the provider is created, from the base URL's host: loopback, private (RFC 1918),
+  link-local or `.local` → `local`, anything else `remote`. After that it changes only when
+  the admin sets it (a vLLM on another network is `remote`), never as a side effect of editing
+  or accepting a base URL.
 - *Result masking* (per profile, applied only when the profile's provider is `remote`):
   - `standard` (default): tool results go to the model as returned, except credentials (below).
   - `masked`: additionally, before a result is sent to the provider, log lines are passed
