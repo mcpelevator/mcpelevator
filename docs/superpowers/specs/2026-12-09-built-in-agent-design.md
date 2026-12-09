@@ -346,10 +346,16 @@ arguments, requested at, expires at) and the run moves to `awaiting_approval`. A
 `setup_script` they can't see can't be judged), and they could already see a server's plain
 env and scripts in the UI. So the rule follows `sealed.py`, not a blanket mask:
 
-- Values the call itself marks secret (keys listed in its `secret_env`, and recognized HTTP
-  credential headers) are sealed before the Approval row is written and shown as `<hidden>`
-  everywhere: the row, the chat card, the run stream. Approving passes the sealed value through
-  to the tool, so the plaintext never sits in an Approval row.
+- Values that WILL be secret after the call are sealed before the Approval row is written
+  and shown as `<hidden>` everywhere: the row, the chat card, the run stream. "Will be secret"
+  is the effective classification against the target server's stored config, not just what the
+  call names: keys in the call's `secret_env`, or, when the call omits `secret_env`, every key
+  already sealed on the server (`sealed.resolve` keeps a key as secret as it was), plus
+  recognized HTTP credential headers. This is computed by ONE function in `sealed.py` that
+  `sealed.resolve` itself uses, so the approval mask and the save can't disagree. Approving
+  passes the sealed value through to the tool, so the plaintext never sits in an Approval row.
+  A test covers an `update_server` that replaces an existing secret under an innocuous key
+  without sending `secret_env`.
 - Plain env values, scripts and commands are shown in full in the chat card and the run view,
   to the users allowed to answer.
 - The Activity feed shows the run, trigger and tool name only, never arguments.
