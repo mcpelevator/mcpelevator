@@ -169,8 +169,8 @@ Its **tool policy**:
   `install_from_catalog` and `install_from_repository` when the call creates a local-runner
   or `docker` server, or changes any field of one that is NOT on a named safe list. The safe
   list is an allowlist of fields that cannot make the host run anything (name, slug,
-  `disabled_tools`, `tool_overrides`, idle timeout, auth provider, exposure, timeouts,
-  `health_check_tool` and its arguments...); everything else, including `command`, `args`,
+  `disabled_tools`, `tool_overrides`, idle timeout, auth provider, exposure, timeouts...);
+  everything else, including `command`, `args`,
   `runner`, `env` (e.g. `LD_PRELOAD`, `NODE_OPTIONS`), `setup_script`, `repo_url`, `repo_ref`,
   `post_clone_script`, `health_check_command` and the image, is host-code. An allowlist, not a
   denylist, so a launch field added later is host-code until someone decides otherwise. A test
@@ -182,6 +182,13 @@ Its **tool policy**:
   keyed on (server, tool), not the name alone: a profile allows it per server (or per server +
   tool), and it is in no tier by default. The built-in `mcpelevator` server is never a valid
   target, so a deny list can't be bypassed by calling a control tool through it.
+- **Deferred hosted-tool calls** get the same gate. Setting or changing `health_check_tool`
+  or `health_check_arguments` (on any runner, remote included) makes the supervisor call that
+  hosted tool later, at startup and on every interval (`unit._health_tool_call`), with no
+  restart. So the gate treats such an edit exactly as a `call_server_tool(server, tool)` with
+  those arguments, for the policy, the confirm set and pre-authorized sets. The general rule:
+  any argument that makes mcpelevator invoke a hosted tool later is gated as that invocation.
+  A test covers configuring a tool the profile forbids as a health check.
 - **Confirm set**: calls that need a human yes before they run, defaulting to every
   `destructive` tool and every host-code call. Every confirmation, in chat or unattended, is
   an Approval (below); in chat it shows inline in the run, so a closed drawer just leaves the
