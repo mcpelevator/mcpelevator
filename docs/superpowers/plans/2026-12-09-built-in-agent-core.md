@@ -864,13 +864,13 @@ def test_preauthorized_set_defers_everything_else(client, admin):
 ### Task 11: `sealed` helpers for approvals
 
 **Files:**
-- Modify: `backend/app/sealed.py`, `CLAUDE.md` (the "Secret env" paragraph names `sealed.open_for_execution` and the approval executor as the one other decrypt site)
+- Modify: `backend/app/sealed.py`, `backend/app/registry/service.py` (the update path's `required_env` union calls `will_be_secret`), `CLAUDE.md` (the "Secret env" paragraph names `sealed.open_for_execution` and the approval executor as the one other decrypt site)
 - Test: `backend/tests/test_sealed_approvals.py`
 
 **Interfaces:**
 - Produces:
-  - `def will_be_secret(stored: dict[str, str], incoming: dict[str, str], secret: set[str] | None, *, credential_headers: bool = False) -> set[str]`. Returns the keys of `incoming` that will be stored sealed: those in `secret`, or, when `secret is None`, those already sealed in `stored`. With `credential_headers=True` it adds keys whose lowercase name is in `registry.portable._CREDENTIAL_HEADERS` (move that set into `sealed.py` as `CREDENTIAL_HEADERS` and import it back into `portable.py`). `resolve` must call `will_be_secret(stored, incoming, secret)` for its `is_secret` decision, so the approval mask and the save can't disagree.
-  - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None) -> dict`. Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, set(secret_env) if "secret_env" in container else None, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools return a copy unchanged.
+  - `def will_be_secret(stored: dict[str, str], incoming: dict[str, str], secret: set[str] | None, *, required: set[str] = frozenset(), credential_headers: bool = False) -> set[str]`. Returns the keys of `incoming` that will be stored sealed: those in `secret`, or, when `secret is None`, those already sealed in `stored`, plus the keys of `incoming` in `required` (the server's declared bindings, which the update path always seals: `service.py`'s `if server.required_env:` branch, ~L2618). That branch must call `will_be_secret(env_before, incoming_env, secret, required=set(server.required_env))` in place of its inline union, so it and the approval can't disagree. With `credential_headers=True` it adds keys whose lowercase name is in `registry.portable._CREDENTIAL_HEADERS` (move that set into `sealed.py` as `CREDENTIAL_HEADERS` and import it back into `portable.py`). `resolve` must call `will_be_secret(stored, incoming, secret)` for its `is_secret` decision, so the approval mask and the save can't disagree.
+  - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None, required: set[str] = frozenset()) -> dict`. `stored_env` and `required` are the target server's stored `env` and `required_env` (empty for a new server). Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, set(secret_env) if "secret_env" in container else None, required=required, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools return a copy unchanged.
   - `WRITE_ONLY_ARG_FIELDS = frozenset({"oidc_client_secret", "oauth_client_secret"})`: the write-only credential fields outside `env` (`SettingsUpdate.oidc_client_secret`, `ServerCreate`/`ServerUpdate.oauth_client_secret`). `seal_call_args` also seals, for every tool and at any depth, each value under one of these keys that is not `""` or `HIDDEN`, so an `update_settings` Approval never holds a usable OIDC client secret. `open_for_execution` unseals them too.
   - `def display_args(args: dict) -> dict`. Returns a deep copy with every sealed string replaced by `HIDDEN`, for the chat card, the run view and the stream.
   - `def open_for_execution(args: dict) -> dict`. Returns a deep copy with every sealed string value under an `env` mapping or a `WRITE_ONLY_ARG_FIELDS` key unsealed. Its docstring states that only `agent.gate.CallGate` may call it.
@@ -906,6 +906,12 @@ def test_update_replacing_an_existing_secret_under_an_innocuous_key_without_secr
     stored = {"NOTES": seal("old")}
     sealed_args = seal_call_args("update_server", {"server_id": "s", "changes": {"env": {"NOTES": "new-secret"}}}, stored)
     assert is_sealed(sealed_args["changes"]["env"]["NOTES"])
+
+def test_filling_an_unset_required_binding_is_sealed_without_secret_env():
+    sealed_args = seal_call_args("update_server", {"server_id": "s", "changes": {"env": {"NOTES": "opaque-0123"}}}, {}, {"NOTES"})
+    assert is_sealed(sealed_args["changes"]["env"]["NOTES"])
+    assert "opaque-0123" not in json.dumps(display_args(sealed_args))
+    assert will_be_secret({}, {"NOTES": "x", "MODE": "y"}, None, required={"NOTES"}) == {"NOTES"}
 
 def test_credential_header_is_hidden_in_the_approval_even_if_not_secret():
     a = seal_call_args("update_server", {"server_id": "s", "changes": {"env": {"Authorization": "Bearer x"}}}, {})
@@ -1073,7 +1079,7 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
     5. On the result:
        - `str` output → `succeeded`.
        - `DeferredToolRequests` → hand it to `_pause` (Task 14).
-       - In every case, success and every exception exit alike, store `history = ModelMessagesTypeAdapter.dump_json(exposure.scrub_messages(seal_history(messages)))`. `def seal_history(messages) -> messages` applies `sealed.seal_call_args(part.tool_name, part.args_as_dict(), stored_env_of(args))` to EVERY `ToolCallPart`, executed or pending, so a call that never paused (a remote `create_server` with `secret_env`) is stored sealed too. `debug.scrub` alone can't recognize an arbitrary secret value. The same function seals parts as they enter `_live` and the event stream. Also store the usage totals from `result.usage()` (or the run's usage on an exception exit), which already include the starting `usage` passed in step 4, so `max_steps` and `max_total_tokens` bound the whole run across every pause and resume, not each execution. The same holds for time: `timeout_s` bounds the run's total execution time across resumes, and time spent waiting for an Approval or a slot does not count (`agent_approval_timeout_s` bounds the wait). A continued conversation (`send`) starts usage and `exec_seconds` again from zero: each message gets its own budget. Store `cost_estimate = Σ tokens × cost / 1e6` when `snapshot.cost` is set.
+       - In every case, success and every exception exit alike, store `history = ModelMessagesTypeAdapter.dump_json(exposure.scrub_messages(seal_history(messages)))`. `def seal_history(messages) -> messages` applies `sealed.seal_call_args(part.tool_name, part.args_as_dict(), *binding_state_of(args))` to EVERY `ToolCallPart`, executed or pending, so a call that never paused (a remote `create_server` with `secret_env`) is stored sealed too. `def binding_state_of(args) -> tuple[dict[str, str] | None, set[str]]` reads the server named by `args.get("server_id")` and returns its stored `env` and `set(required_env or ())`, or `(None, set())` when there is none; `_pause` uses the same function. `debug.scrub` alone can't recognize an arbitrary secret value. The same function seals parts as they enter `_live` and the event stream. Also store the usage totals from `result.usage()` (or the run's usage on an exception exit), which already include the starting `usage` passed in step 4, so `max_steps` and `max_total_tokens` bound the whole run across every pause and resume, not each execution. The same holds for time: `timeout_s` bounds the run's total execution time across resumes, and time spent waiting for an Approval or a slot does not count (`agent_approval_timeout_s` bounds the wait). A continued conversation (`send`) starts usage and `exec_seconds` again from zero: each message gets its own budget. Store `cost_estimate = Σ tokens × cost / 1e6` when `snapshot.cost` is set.
     6. Exceptions:
        - `UsageLimitExceeded` → `stopped_by_limit`.
        - `TimeoutError` → `timed_out`.
@@ -1218,8 +1224,8 @@ def test_retention_sweep_deletes_old_finished_runs(client):
 - Consumes: `sealed.seal_call_args`/`display_args` (Task 11) and `RunHooks.approved` (Task 10).
 - Produces, on `AgentSupervisor`:
   - `async def _pause(self, run, requests: DeferredToolRequests, messages) -> None`. For each `requests.approvals[i]`:
-    - Find the target server's stored env for `server_id` (None otherwise).
-    - Compute `sealed_args = seal_call_args(call.tool_name, exposure.apply_plain_values(call.tool_name, call.args_as_dict(), exposure.effective(snapshot)), stored_env)`. The `secret_only` rewrite comes first, so the stored Approval carries the profile's `secret_env` and the approver sees those values as `<hidden>`, as the spec's `secret_only` mode requires.
+    - Find the target server's binding state, `stored_env, required = binding_state_of(call.args_as_dict())` (Task 13).
+    - Compute `sealed_args = seal_call_args(call.tool_name, exposure.apply_plain_values(call.tool_name, call.args_as_dict(), exposure.effective(snapshot)), stored_env, required)`. The `secret_only` rewrite comes first, so the stored Approval carries the profile's `secret_env` and the approver sees those values as `<hidden>`, as the spec's `secret_only` mode requires.
     - Insert an `AgentApproval(status="pending", expires_at=now + agent_approval_timeout_s)`.
     - Replace the matching `ToolCallPart.args` in `messages` with `sealed_args` before the history is stored.
 
@@ -1266,6 +1272,9 @@ def test_approving_create_server_with_a_new_secret(client, write_profile_confirm
 
 def test_approving_update_that_replaces_a_secret_under_an_innocuous_key(client, ...):
     ...  # server env {"NOTES": seal("old")}; update_server changes.env NOTES="new" (no secret_env); same assertions
+
+def test_approving_update_that_fills_an_unset_required_binding(client, ...):
+    ...  # server required_env ["NOTES"], env {}; update_server changes.env NOTES="opaque-0123" (no secret_env); same assertions
 
 def test_update_settings_approval_never_stores_the_oidc_secret(client, admin_profile(allow=["update_settings"])):
     scripted(call("update_settings", {"changes": {"oidc_client_secret": "opaque-0123"}}), text("ok"))
