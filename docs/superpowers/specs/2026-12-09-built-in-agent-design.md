@@ -243,6 +243,28 @@ Its **tool policy**:
   those arguments, for the policy, the confirm set and pre-authorized sets. The general rule:
   any argument that makes mcpelevator invoke a hosted tool later is gated as that invocation.
   A test covers configuring a tool the profile forbids as a health check.
+- **A hosted tool is its upstream identity, not its exposed name.** `disabled_tools` and
+  `tool_overrides` are safe fields, but they change which tool a name reaches: a rename may
+  take a hidden tool's name (`bridge/host.py`'s `_ToolTransform._get_tool`), and an alias
+  answers for a tool it isn't listed as. So hiding an allowed tool and renaming a forbidden
+  one onto its name would turn an allowed name into a forbidden call. Every hosted-tool
+  permission (a profile's per-tool allow, a trigger's pre-authorization, the check on a
+  `health_check_tool` edit) is therefore keyed on (server, upstream tool name), the identity
+  the bridge already stamps under `UPSTREAM_META_KEY`:
+  - The gate maps the name the model uses to its upstream name with the same pure resolver
+    the bridge uses (factored out of `_ToolTransform`, so the two can't drift), against the
+    server's stored policy, and checks the policy on that.
+  - The check binds at execution. The gate passes that upstream name with the call
+    (`call_server_tool` gains an internal expected-identity field, sent as request `_meta`),
+    and the bridge refuses the call if the tool the name resolves to has a different
+    upstream identity. A bridge still running an older policy, or a policy edited between
+    the check and the call, then fails closed instead of running another tool.
+  - A health check stores the upstream identity it was approved for and passes it the same
+    way, so a later rename onto that name makes the check fail with a clear reason
+    instead of calling another tool on every interval.
+
+  Tests cover hide-and-rename, a call through an alias, an edit racing the bridge's restart,
+  and a rename onto a health check's tool name.
 - **Confirm set**: calls that need a human yes before they run, defaulting to every
   `destructive` tool and every host-code call. Every confirmation, in chat or unattended, is
   an Approval (below); in chat it shows inline in the run, so a closed drawer just leaves the
