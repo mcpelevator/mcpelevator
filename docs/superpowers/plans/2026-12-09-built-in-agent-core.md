@@ -1063,9 +1063,11 @@ If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the 
   - `async def answer(self, approval_id: str, principal: Principal, approve: bool, reason: str | None) -> AgentApproval`:
     - Only the run's user or an admin may answer; anyone else gets a 404, like a non-visible resource.
     - The decision is an atomic conditional `UPDATE agentapproval SET status=…, answered_by_…, answered_at WHERE id=:id AND status='pending'`. A rowcount of 0 → 409 `"this approval was already answered"`.
+    - The answer's UPDATE is committed in its own transaction first. Only then, in a new transaction, `answer` counts the run's `pending` approvals. So whichever of two concurrent answers commits last sees zero pending; neither can miss the other's committed write and leave the run stranded.
     - When no approvals of the run remain `pending`, claim the resume with a conditional run transition: `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`. Only the request whose update has rowcount 1 calls `resume(run_id, DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in run's approvals}))`. Two different approvals of one run answered at once, or an answer racing the expiry sweep, then resume the run exactly once. The expiry sweep uses the same claim.
   - `resume` re-reads the stored history and runs `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`, reading the `AgentApproval` rows.
   - The expiry sweep marks a `pending` row with `expires_at <= now` as `expired` (treated as Deny, reason `"approval expired"`) and resumes the run when none remain pending.
+  - The same 60-second sweep is the at-least-once backstop: it runs the claim-and-resume step for every `awaiting_approval` run that has no `pending` approval left. A run whose answering request died between its commit and its claim therefore still resumes, at most one sweep later.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1108,6 +1110,10 @@ def test_two_approvals_answered_at_once_resume_the_run_once(client, destructive_
     run_concurrently(lambda: answer(a.id, approve=True), lambda: answer(b.id, approve=True))
     wait_status(run.id, "succeeded")
     assert resume_count(run.id) == 1 and not any(server_exists(s) for s in two_servers)
+
+def test_sweep_resumes_a_run_whose_answers_are_all_in_but_unclaimed(client, destructive_profile, server):
+    ...  # pause; set the approval to 'approved' directly (no claim); client.portal.call(sup._sweep)
+    wait_status(run.id, "succeeded"); assert resume_count(run.id) == 1
 
 def test_approved_create_server_under_secret_only_stores_values_sealed(client, profile(tier="write", plain_values="secret_only", confirm_add=["create_server"])):
     scripted(call("create_server", {"spec": {"name": "x", "runner": "remote", "command": "https://u.example/mcp", "env": {"MODE": "dev"}}}), text("made"))
