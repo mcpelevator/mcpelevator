@@ -747,7 +747,7 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
     3. `tools.touches_hosted_tool_fields(name, tool_args, source_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent")`. `source_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server`, else `None`.
        The same check also runs in `approval_required_func`: a call that touches these fields is never deferred. It reaches `call_tool` and is refused there, so no Approval row is ever written for it.
     4. `exposure.apply_plain_values(name, tool_args, snapshot.exposure)` (Task 12).
-    5. If `ctx.tool_call_approved`: `row_args = hooks.approved(ctx.tool_call_id)`. `None` → raise `ModelRetry("this call was not approved")`. Otherwise `tool_args = sealed.open_for_execution(row_args)` (Task 11).
+    5. If `ctx.tool_call_approved`: `row_args = hooks.approved(ctx.tool_call_id)`. `None` → raise `ModelRetry("this call was not approved")`. Otherwise `tool_args = exposure.apply_plain_values(name, sealed.open_for_execution(row_args), snapshot.exposure)` (Tasks 11–12). The rewrite is idempotent, and applying it again here means an approval can never drop the profile's `secret_only` rule.
     6. `result = await super().call_tool(name, tool_args, ctx, tool)`.
     7. If `TOOLS[name].returns_credential`: `await hooks.reveal(ctx.tool_call_id, name, result)` and return `"credential created, shown to the user"`.
 
@@ -1055,7 +1055,7 @@ If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the 
 - Produces, on `AgentSupervisor`:
   - `async def _pause(self, run, requests: DeferredToolRequests, messages) -> None`. For each `requests.approvals[i]`:
     - Find the target server's stored env for `server_id` (None otherwise).
-    - Compute `sealed_args = seal_call_args(call.tool_name, call.args_as_dict(), stored_env)`.
+    - Compute `sealed_args = seal_call_args(call.tool_name, exposure.apply_plain_values(call.tool_name, call.args_as_dict(), snapshot.exposure), stored_env)`. The `secret_only` rewrite comes first, so the stored Approval carries the profile's `secret_env` and the approver sees those values as `<hidden>`, as the spec's `secret_only` mode requires.
     - Insert an `AgentApproval(status="pending", expires_at=now + agent_approval_timeout_s)`.
     - Replace the matching `ToolCallPart.args` in `messages` with `sealed_args` before the history is stored.
 
@@ -1063,7 +1063,7 @@ If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the 
   - `async def answer(self, approval_id: str, principal: Principal, approve: bool, reason: str | None) -> AgentApproval`:
     - Only the run's user or an admin may answer; anyone else gets a 404, like a non-visible resource.
     - The decision is an atomic conditional `UPDATE agentapproval SET status=…, answered_by_…, answered_at WHERE id=:id AND status='pending'`. A rowcount of 0 → 409 `"this approval was already answered"`.
-    - When no approvals of the run remain `pending`, call `resume(run_id, DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in run's approvals}))`.
+    - When no approvals of the run remain `pending`, claim the resume with a conditional run transition: `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`. Only the request whose update has rowcount 1 calls `resume(run_id, DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in run's approvals}))`. Two different approvals of one run answered at once, or an answer racing the expiry sweep, then resume the run exactly once. The expiry sweep uses the same claim.
   - `resume` re-reads the stored history and runs `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`, reading the `AgentApproval` rows.
   - The expiry sweep marks a `pending` row with `expires_at <= now` as `expired` (treated as Deny, reason `"approval expired"`) and resumes the run when none remain pending.
 
@@ -1100,6 +1100,22 @@ def test_approving_create_server_with_a_new_secret(client, write_profile_confirm
 
 def test_approving_update_that_replaces_a_secret_under_an_innocuous_key(client, ...):
     ...  # server env {"NOTES": seal("old")}; update_server changes.env NOTES="new" (no secret_env); same assertions
+
+def test_two_approvals_answered_at_once_resume_the_run_once(client, destructive_profile, two_servers):
+    scripted(calls(("delete_server", {"server_id": two_servers[0]}), ("delete_server", {"server_id": two_servers[1]})), text("done"))
+    run = start(...); wait_status(run.id, "awaiting_approval")
+    a, b = approvals(run.id)
+    run_concurrently(lambda: answer(a.id, approve=True), lambda: answer(b.id, approve=True))
+    wait_status(run.id, "succeeded")
+    assert resume_count(run.id) == 1 and not any(server_exists(s) for s in two_servers)
+
+def test_approved_create_server_under_secret_only_stores_values_sealed(client, profile(tier="write", plain_values="secret_only", confirm_add=["create_server"])):
+    scripted(call("create_server", {"spec": {"name": "x", "runner": "remote", "command": "https://u.example/mcp", "env": {"MODE": "dev"}}}), text("made"))
+    run = start(...); wait_status(run.id, "awaiting_approval")
+    [a] = approvals(run.id)
+    assert a.args["spec"]["secret_env"] == ["MODE"] and is_sealed(a.args["spec"]["env"]["MODE"])
+    answer(a.id, approve=True); wait_status(run.id, "succeeded")
+    assert is_sealed(server_by_name("x").env["MODE"])
 
 def test_import_then_enable_pauses_at_the_import(client, write_profile):
     scripted(call("import_server_definition", {"definition": DEF}), text("x"))
