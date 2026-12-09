@@ -579,6 +579,8 @@ Put the shared fixtures (`admin_client`, `member_client` with enforcement on and
     - `import_servers`: any entry with a `command` key (an `mcpServers` paste), or any `mcpelevator.servers` entry whose `runner` is local.
     - `import_server_definition`, `commit_blueprint`, `install_from_catalog`, `install_from_repository`: always `True`, since the created runner can't be read from the arguments.
     - Every other tool: `False`.
+  - `AGENT_SETTINGS = frozenset({"agent_enabled", "agent_model_catalog_url", "agent_max_concurrent_runs", "agent_run_retention_days", "agent_approval_timeout_s"})` and `AGENT_USER_FIELDS = frozenset({"agent"})`.
+  - `def touches_agent_config(tool: str, args: dict) -> bool`. The spec's "the agent's own configuration is never editable by its runs". Returns `True` for `update_settings` whose `changes` name any key in `AGENT_SETTINGS`, and for `create_user`/`update_user` whose arguments name a key in `AGENT_USER_FIELDS` (if the control MCP ever exposes it). The browser's `PATCH /api/settings` and `/api/users` keep every field; only an agent run's tool call is refused.
   - `def touches_hosted_tool_fields(tool: str, args: dict, source_health_tool: str | None = None) -> bool`. Returns `True` when the call would set or copy a field in `HOSTED_TOOL_FIELDS`:
     - `create_server`: a non-null value for one of them in `args["spec"]`.
     - `update_server`: one of them in `args["changes"]`.
@@ -599,6 +601,11 @@ def test_every_control_mcp_tool_is_classified_with_its_annotation_tier(client):
         a = t.get("annotations") or {}
         want = "read" if a.get("readOnlyHint") else "destructive" if a.get("destructiveHint") else "add" if a.get("destructiveHint") is False else "write"
         assert tools.TOOLS[t["name"]].tier == want, t["name"]
+
+def test_every_agent_setting_is_guarded():
+    assert {f for f in SettingsUpdate.model_fields if f.startswith("agent_")} == tools.AGENT_SETTINGS
+    assert tools.touches_agent_config("update_settings", {"changes": {"agent_enabled": False}})
+    assert not tools.touches_agent_config("update_settings", {"changes": {"idle_timeout_s": 60}})
 
 def test_every_server_field_is_safe_or_host_code_or_hosted_tool():
     fields = set(ServerCreate.model_fields) | set(ServerUpdate.model_fields)
@@ -775,7 +782,8 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
     1. `switches.refusal(...)` → raise `AgentStopped(reason)` (a module exception; the supervisor ends the run `cancelled` with the reason).
     2. `not offered(...)` → raise `ModelRetry(f"{name} is not available to this agent profile")`.
     3. `tools.touches_hosted_tool_fields(name, tool_args, source_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent")`. `source_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server`, else `None`.
-       The same check also runs in `approval_required_func`: a call that touches these fields is never deferred. It reaches `call_tool` and is refused there, so no Approval row is ever written for it.
+       Then `tools.touches_agent_config(name, tool_args)` → raise `ModelRetry("an agent run can't change the agent's own settings")`. This runs for approved calls too: no Approval can grant it.
+       The same checks also run in `approval_required_func`: a call that touches these fields is never deferred. It reaches `call_tool` and is refused there, so no Approval row is ever written for it.
     4. `exposure.plain_values_refusal(name, tool_args, exposure.effective(snapshot))` → raise `ModelRetry(reason)`. Then `exposure.apply_plain_values(name, tool_args, exposure.effective(snapshot))` (Task 12). The refusal also runs in `approval_required_func`, like step 3, so a refused call is never deferred.
     5. If `ctx.tool_call_approved`: `row_args = hooks.approved(ctx.tool_call_id)`. `None` → raise `ModelRetry("this call was not approved")`. Otherwise `tool_args = exposure.apply_plain_values(name, sealed.open_for_execution(row_args), exposure.effective(snapshot))` (Tasks 11–12). The rewrite is idempotent, and applying it again here means an approval can never drop the profile's `secret_only` rule.
     6. `result = await super().call_tool(name, tool_args, ctx, tool)`.
@@ -795,6 +803,11 @@ def test_allow_grants_above_tier_and_deny_wins(client, admin):
 def test_a_called_but_unlisted_tool_is_refused(client, admin):
     out = run_agent(client, policy(tier="read"), script=call("delete_server", {"server_id": "x"}))
     assert "not available to this agent profile" in last_tool_return(out)
+
+def test_a_run_cannot_change_agent_settings_even_approved(client, admin, policy(tier="destructive", allow=["update_settings"])):
+    out = run_agent(client, policy, script=call("update_settings", {"changes": {"agent_max_concurrent_runs": 64}}))
+    assert "can't change the agent's own settings" in last_tool_return(out) and not isinstance(out.output, DeferredToolRequests)
+    assert get_setting("agent_max_concurrent_runs") != 64
 
 def test_destructive_call_defers(client, admin):
     out = run_agent(client, policy(tier="destructive"), script=call("delete_server", {"server_id": sid}))
