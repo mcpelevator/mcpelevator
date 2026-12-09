@@ -352,8 +352,15 @@ env and scripts in the UI. So the rule follows `sealed.py`, not a blanket mask:
   call names: keys in the call's `secret_env`, or, when the call omits `secret_env`, every key
   already sealed on the server (`sealed.resolve` keeps a key as secret as it was), plus
   recognized HTTP credential headers. This is computed by ONE function in `sealed.py` that
-  `sealed.resolve` itself uses, so the approval mask and the save can't disagree. Approving
-  passes the sealed value through to the tool, so the plaintext never sits in an Approval row.
+  `sealed.resolve` itself uses, so the approval mask and the save can't disagree. The plaintext
+  never sits in an Approval row. On **Approve**, the executor unseals those values in memory
+  immediately before invoking the tool, because the save path (`sealed.resolve`) rightly refuses
+  an incoming value that is already a sealed token; the tool then seals them again on save.
+  This is the one other place a value is decrypted besides `runners.build_spec`: one helper in
+  `sealed.py` (e.g. `open_for_execution`), called only by the approval executor, never in a
+  response, log line or transcript. CLAUDE.md's "Secret env" paragraph is updated to name it.
+  A test covers approving a `create_server` with a new secret and an `update_server` that
+  replaces one.
   A test covers an `update_server` that replaces an existing secret under an innocuous key
   without sending `secret_env`.
 - Plain env values, scripts and commands are shown in full in the chat card and the run view,
