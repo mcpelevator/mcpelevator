@@ -35,11 +35,12 @@ runs without asking; anything outside it pauses for approval instead of failing.
 
 ## Non-goals
 
-- Running a model inside the container (vLLM, llama.cpp, a small CPU model). A free local
-  option is reached by pointing a provider at Ollama/LM Studio/vLLM elsewhere. A "super low
-  stakes" bundled model can be revisited later; it is out of v1.
+- A model baked into the image. The optional **Local model** (see below) is a separate
+  download an admin starts; the image carries no engine and no weights. Bigger local models
+  are reached by pointing a provider at Ollama/LM Studio/vLLM elsewhere.
+- GPU inference for the Local model. It is a CPU build for simple tasks.
 - Hardcoded model lists, a default model, or a per-model capability table anywhere in the
-  code.
+  code. (The Local model's choices live in the external model registry, not the code.)
 - Native cloud-auth-only providers (AWS Bedrock with SigV4, Vertex AI with service accounts)
   in v1. They are reachable through OpenRouter or a LiteLLM proxy and can be a fourth wire
   format later.
@@ -214,6 +215,71 @@ refused if the model calls one anyway.
 Admins create providers and profiles. Each profile has a visibility: admins only, or all users
 with the agent enabled. Members use profiles; they don't see provider API keys or base URL
 headers.
+
+### Local model (optional download)
+
+An admin can download a small CPU model and run it inside the container, for simple tasks
+with tool calling when no AI API is wanted. Nothing ships in the image and nothing is
+downloaded until an admin asks.
+
+**Two parts.** The *engine* is llama.cpp's prebuilt CPU `llama-server` (OpenAI-compatible,
+tool calling with `--jinja`). The *model* is one GGUF file.
+
+**The model registry** is a separate public repository (working name
+`mcpelevator/model-registry`) holding one `registry.json`, so the choice of models changes
+without an mcpelevator release and no model list lives in this codebase. Each entry has: id,
+display name, one-line "good for" text, download URL (a Hugging Face `resolve` URL or a path
+relative to the registry), size in bytes, SHA-256, quantization, context length, minimum free
+RAM, license name and URL, the `llama-server` arguments it needs (e.g. chat template), the
+minimum engine build, and the date the registry's CI last verified it. The document has a
+`schema_version`; mcpelevator refuses a version it doesn't know.
+
+- **Signed.** The registry publishes `registry.json.sig`, an Ed25519 signature made with a
+  key held by the maintainer, not by CI. mcpelevator embeds the public key and refuses an
+  unsigned or badly signed registry (`cryptography` is already a dependency).
+- **Verified by CI.** The registry repo's CI checks the schema, downloads every file, checks
+  size and hash, then starts the pinned engine with each model and runs a small tool-calling
+  check (pick the right tool from several, pass well-formed arguments, answer without a tool
+  when none fits). An entry that fails is not published. "Capable of tool calling" is a
+  tested fact, not a claim.
+- **Overridable.** Settings carry the registry URL and public key, so a fork, a company mirror
+  or an air-gapped copy (with files served relative to it) works the same way.
+- The registry is cached in `<data_dir>`, refreshed on opening the Local model page and at
+  most daily, and the last good copy is used when the fetch fails.
+
+**The engine is pinned in mcpelevator's code, not the registry.** The engine is executable
+code; a model is data. Pinning the engine (release tag plus per-architecture asset URL and
+SHA-256) in a reviewed module means a compromised registry can't make an instance download
+and run a new binary. Bumping it is an ordinary PR, like a lockfile. A registry entry that
+needs a newer engine than the instance pins shows "needs a newer mcpelevator" and can't be
+downloaded. An architecture without a prebuilt asset shows the feature as unavailable.
+
+**Download.** Settings → Agent → Local model lists the registry's entries with size, RAM need,
+license and "good for" text. Download checks free disk first, fetches the engine (if not
+present) and the model into `<data_dir>/local-model/`, resumes an interrupted transfer, and
+verifies size and SHA-256 before moving the file into place; a mismatch deletes it. Progress
+streams to the page. **Remove** deletes the files. One model is active at a time; others can
+stay downloaded.
+
+**Running.** A supervised process (`agent/local_model.py`), not an MCP server unit:
+
+- Loopback only, on a free port, with a random per-process API key (`--api-key`) so other
+  local processes can't use it.
+- Started on demand by the first request, held until ready (like idle wake), and stopped
+  after an idle timeout (default 10 minutes).
+- Bounded: a thread cap (default half the cores), lowered CPU priority (`nice`), the entry's
+  context length capped by a setting, one request at a time with the rest queued. Before
+  starting, it checks free RAM against the entry's minimum and refuses with a clear reason.
+- Its log is kept like a server's log, and its start/stop/failure reach the container log.
+
+**As a provider.** An active local model appears as a built-in provider named **Local model**
+(`openai_chat`, locality `local`, base URL and key managed by mcpelevator, not editable). It
+is picked in profiles and triggers like any provider; the model id is the registry entry.
+Test works as for any provider. Everything else (tiers, approvals, data exposure) applies
+unchanged; small models pick wrong tools more often, so approvals remain the backstop.
+
+**Licensing.** mcpelevator downloads on the admin's request and redistributes nothing; the
+license is shown and must be acknowledged before the first download of an entry.
 
 ### Data exposure (operator's choice)
 
@@ -468,8 +534,9 @@ control MCP docs" convention.
 - What reaches the model, credential handling, and whether the agent may write plain values
   are choices the admin (and, tighter only, the trigger owner) makes, not fixed rules.
 
-- The agent connects to AI APIs only; mcpelevator does not run a model (a bundled tiny model
-  may be revisited later).
+- The agent connects to AI APIs. A small CPU model is an optional, separate download, run
+  inside the container on request.
+- The Local model's choices come from a small registry in its own repository, not the code.
 - As many providers as possible, including NanoGPT and OpenCode Zen.
 - No hardcoded model lists.
 - Role-based controls on what the agent can do.
@@ -501,6 +568,9 @@ control MCP docs" convention.
 - Chat confirmations are Approvals, so they survive a closed drawer.
 - Enforcement off: runs act as the local admin, matching the rest of the control plane.
 - 30-day default run retention.
+- Local model: llama.cpp `llama-server` as the engine, pinned in code; a signed registry
+  (maintainer-held Ed25519 key) verified by its own CI; loopback with a per-process key,
+  start on demand, 10-minute idle stop, thread cap and `nice`, one request at a time.
 
 ## Left to the builder
 
@@ -523,3 +593,8 @@ control MCP docs" convention.
 - Whether agent configuration is also exposed as control MCP tools (see above).
 - ADR: record "agent runs act as a user through the existing `/api` + `policy` path" and
   "triggers read the lifecycle journal" as `docs/adr/0006-*.md`.
+- Which models the registry starts with (small instruct models with tool-calling templates,
+  e.g. in the 1.5–4B range at 4-bit; chosen by the registry CI's results, not here), and the
+  registry CI's exact tool-calling check.
+- Whether the pinned engine's prebuilt Linux assets run on the image's base (glibc, shared
+  libraries in the archive) for both amd64 and arm64, and the fallback when one doesn't.
