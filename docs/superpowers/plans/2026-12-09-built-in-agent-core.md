@@ -1056,7 +1056,7 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
     3. Build `model = providers.build_model(...)`, then `Agent(model, output_type=[str, DeferredToolRequests], instructions=BASE_PROMPT + profile system prompt + page-context note, toolsets=[gate.build(snapshot, gate.control_toolset(app, token), hooks)], capabilities=[ProcessHistory(exposure.masking_processor(...))], model_settings=ModelSettings(temperature=…, max_tokens=…, extra_body=…, + reasoning effort when set))` under `identity.live(run_id, user_id)`.
        The page-context note is `"The user is looking at server <id>."` or `"… group <name>."`, built only from the validated `page_context` keys `server_id` and `group`, never free text.
        When `snapshot.context_window` is set, add a second `ProcessHistory(fit_window(snapshot.context_window))` after masking. `def fit_window(window: int)` returns a processor: when the previous request's `ctx.usage.input_tokens` exceeds `0.8 * window`, it replaces the content of the oldest `ToolReturnPart`s, never the latest request's, with `"[result trimmed to fit the model's context window]"`, until half of them are trimmed. Its output replaces the history, like masking's.
-    4. Iterate `agent.run_stream_events(prompt, message_history=…, deferred_tool_results=…, usage=RunUsage(requests=row.requests, tool_calls=row.tool_calls, input_tokens=row.input_tokens, output_tokens=row.output_tokens, cache_read_tokens=row.cache_read_tokens, cache_write_tokens=row.cache_write_tokens), usage_limits=UsageLimits(request_limit=max_steps, tool_calls_limit=max_steps, total_tokens_limit=max_total_tokens))` inside `asyncio.timeout(max(1.0, timeout_s - row.exec_seconds))`, timing the execution with `time.monotonic()` and adding the elapsed seconds to `exec_seconds` on every exit (in the same write as the history). Map the events to the SSE schema: `PartStartEvent`/`PartDeltaEvent` text → `text`; `FunctionToolCallEvent` → `tool_call`; `FunctionToolResultEvent` → `tool_result`; the final result event → done.
+    4. Iterate `agent.run_stream_events(prompt, message_history=…, deferred_tool_results=…, usage=RunUsage(requests=row.requests, tool_calls=row.tool_calls, input_tokens=row.input_tokens, output_tokens=row.output_tokens, cache_read_tokens=row.cache_read_tokens, cache_write_tokens=row.cache_write_tokens), usage_limits=UsageLimits(request_limit=max_steps, tool_calls_limit=max_steps, total_tokens_limit=max_total_tokens))` inside `asyncio.timeout(remaining)` with `remaining = timeout_s - row.exec_seconds` (no floor: when `remaining <= 0` the run ends `timed_out` at once, before building the Agent, so an approved call is never executed past the budget), timing the execution with `time.monotonic()` and adding the elapsed seconds to `exec_seconds` on every exit (in the same write as the history). Map the events to the SSE schema: `PartStartEvent`/`PartDeltaEvent` text → `text`; `FunctionToolCallEvent` → `tool_call`; `FunctionToolResultEvent` → `tool_result`; the final result event → done.
     5. On the result:
        - `str` output → `succeeded`.
        - `DeferredToolRequests` → hand it to `_pause` (Task 14).
@@ -1140,7 +1140,11 @@ def test_budget_spans_approval_pauses(client, profile(tier="destructive", max_st
 def test_time_budget_spans_approval_pauses(client, profile(tier="destructive", timeout_s=10), fake_clock):
     scripted(sleep(6), call("delete_server", {"server_id": sid}), sleep(6), text("done"))
     run = wait_status(start(...).id, "awaiting_approval"); fake_clock.advance(3600); approve_all(run)
-    row = wait_status(run.id, "timed_out"); assert 9 <= row.exec_seconds <= 11  # the wait didn't count
+    row = wait_status(run.id, "timed_out"); assert 9.5 <= row.exec_seconds <= 10.5  # the wait didn't count, and nothing ran past the budget
+
+def test_an_exhausted_budget_times_out_without_executing(client, paused_run_with(exec_seconds=600, timeout_s=600)):
+    approve_all(paused_run); row = wait_status(paused_run.id, "timed_out")
+    assert model_calls(paused_run.id) == 0 and server_exists(target)
 
 def test_custom_provider_without_catalog_starts_a_run(client, no_catalog_cache, custom_provider_profile):
     scripted(text("hi")); assert wait_status(start(client, custom_provider_profile, "hello").id, "succeeded")
