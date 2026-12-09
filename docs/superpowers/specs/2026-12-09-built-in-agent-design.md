@@ -29,8 +29,9 @@ runs without asking; anything outside it pauses for approval instead of failing.
   through the same `/api` routes and `policy` checks as the UI and the control MCP.
 - Role-based limits on top of that ceiling: per-profile tool tier, allow/deny lists, and which
   calls need a confirmation.
-- Maximum provider coverage by configuration, not code: a provider is a preset (data), and
-  three wire formats cover nearly every provider.
+- Maximum provider coverage by data, not code: providers and their models come from the
+  models.dev catalog, fetched at runtime rather than shipped, and three wire formats cover
+  nearly every provider.
 - Runs survive a restart, including a run paused for approval.
 
 ## Non-goals
@@ -40,7 +41,8 @@ runs without asking; anything outside it pauses for approval instead of failing.
   are reached by pointing a provider at Ollama/LM Studio/vLLM elsewhere.
 - GPU inference for the Local model. It is a CPU build for simple tasks.
 - Hardcoded model lists, a default model, or a per-model capability table anywhere in the
-  code. (The Local model's choices live in the external model registry, not the code.)
+  code. (Hosted providers' models and capabilities come from models.dev at runtime; the Local
+  model's choices live in the external model registry.)
 - Native cloud-auth-only providers (AWS Bedrock with SigV4, Vertex AI with service accounts)
   in v1. They are reachable through OpenRouter or a LiteLLM proxy and can be a fourth wire
   format later (pydantic-ai has models for both, behind extras we don't install yet).
@@ -55,6 +57,7 @@ runs without asking; anything outside it pauses for approval instead of failing.
   transcript, a log line, or a response to the browser.
 - A crash-looping server spawns an unbounded number of agent runs (cost and noise storm).
 - Adding a provider requires writing code; using a new model requires an mcpelevator release.
+- A change on models.dev sends a stored API key to a new host without an admin accepting it.
 
 ## Constraints
 
@@ -118,7 +121,8 @@ pydantic-ai.
 
 ### Providers
 
-A **Provider** is a configured connection to an AI API: a name, a preset (or "custom"), a
+A **Provider** is a configured connection to an AI API: a name, a catalog provider id (or
+"custom"), a
 base URL, a wire format, an auth style, a sealed API key (optional: local servers often need
 none), and optional extra headers (sealed per key like server headers).
 
@@ -147,34 +151,90 @@ stored as JSON with `ModelMessagesTypeAdapter`; mcpelevator has no message model
 header (Azure OpenAI), `none`, plus arbitrary extra headers. The API key goes to the
 provider object; any other header goes on its HTTP client.
 
-**Presets** are data: one entry per provider with display name, default base URL, wire
-format (which names the pydantic-ai model class), provider class, auth style, and how to list
-models (path + response shape). A preset uses pydantic-ai's named provider where one exists
-(OpenRouter, Groq, Together, Fireworks, DeepSeek, Mistral, xAI, Cerebras, Ollama, vLLM,
-LiteLLM, Azure), and otherwise `OpenAICompatibleProvider`, `OpenAIProvider` or
-`AnthropicProvider` with a base URL (NanoGPT, OpenCode Zen, Synthetic, DeepInfra, LM Studio,
-llama.cpp, the Custom presets). They live in one module
-(`agent/presets.py`), one entry per provider, like catalog sources are one module + one line.
-v1 ships roughly 25 presets, including vLLM, NanoGPT, OpenCode Zen, Synthetic, OpenRouter, Ollama, LM
-Studio, llama.cpp, LiteLLM proxy, OpenAI, Anthropic, Gemini (OpenAI-compatible), Groq,
-Together, Fireworks, DeepSeek, Mistral, xAI, Cerebras, DeepInfra and Azure OpenAI, plus
-**Custom (OpenAI-compatible)**, **Custom (Anthropic-compatible)** and **Custom (OpenAI
-Responses)**. Preset base URLs must be checked against the provider's live docs when written
-(sources disagree for NanoGPT's host and for which OpenCode Zen endpoint serves Claude);
-every preset field stays editable on the provider. A preset's model-listing endpoint is
-independent of its wire format: Synthetic, for example, is documented (secondhand) as listing
-models at the OpenAI-style `https://api.synthetic.new/openai/v1/models` while serving inference
-over Anthropic Messages at `https://api.synthetic.new/anthropic`.
+**The provider catalog is models.dev.** Provider presets and model metadata come from
+[models.dev](https://models.dev), the open (MIT) database of AI providers and models that
+OpenCode reads (source: `sst/models.dev`). One document, `https://models.dev/api.json`
+(about 7 MB; 329 providers and 10,055 models on 2026-12-09), carries:
 
-**Models are never hardcoded.** The model picker loads the provider's model list live.
-pydantic-ai has no model listing, so it goes through the SDK clients the extras already
-install (`AsyncOpenAI(...).models.list()`, `AsyncAnthropic(...).models.list()`) or
-`GET <base>/models` (or the preset's listing path), cached for a few minutes with a refresh
-control, and always allows typing a model id by hand (for providers that don't list, or list
-wrongly). There is no default model: a new profile or trigger has an empty model until one is
-chosen. Capabilities (tool calling, context length) come from the provider's listing metadata
-when it carries them (OpenRouter's `supported_parameters`, for example) and otherwise from the
-**Test** action.
+- per provider: id, name, docs link, the environment variable names its credentials go in
+  (`env`), a base URL (`api`; absent for 25 providers whose SDK knows its own), and the AI
+  SDK package that speaks to it (`npm`).
+- per model: tool calling, reasoning and its effort options, structured output, input and
+  output modalities, context and output limits, cost per million tokens (input, output,
+  cache read/write), knowledge cutoff, release date and `status` (`deprecated`, `beta`).
+  912 models also carry a `provider` override with their own `npm` and `api`. OpenCode,
+  for example, serves its Claude models from `https://opencode.ai/inference/anthropic/v1`
+  over Anthropic Messages, its GPT models over Responses and the rest over Chat Completions.
+
+mcpelevator ships none of this data. `agent/catalog.py` fetches the document in the
+background, once a day, as a conditional request on its ETag. The fetch goes through the
+container's proxy settings and is capped at 32 MB. pydantic models validate only the fields
+above and ignore the rest; a provider or model that fails validation is skipped instead of
+failing the whole document. The last good copy is kept under `<data_dir>` as a cache, like
+the MCP catalog mirror: deletable, never desired state. The source is the
+`agent_model_catalog_url` runtime setting. It defaults to `https://models.dev/api.json`, can
+point at a self-hosted copy, and can be cleared to turn the catalog off. Without a catalog
+(off, air-gapped, or not fetched yet) everything still works through **Custom
+(OpenAI-compatible)**, **Custom (Anthropic-compatible)** and **Custom (OpenAI Responses)**,
+the live model listing, and typed model ids.
+
+**Wire format from `npm`.** The only provider knowledge in code is one small table
+(`agent/wire.py`) from a models.dev `npm` value to a wire format and a pydantic-ai provider:
+
+- `@ai-sdk/openai-compatible` → `openai_chat` with `OpenAICompatibleProvider(base_url=api)`.
+  This covers 288 providers, including NanoGPT, Synthetic, OpenCode, Ollama Cloud and LM
+  Studio.
+- `@ai-sdk/openai` → `openai_responses` with `OpenAIProvider`.
+- `@ai-sdk/anthropic` → `anthropic_messages` with `AnthropicProvider`.
+- `@openrouter/ai-sdk-provider` → `openai_chat` with pydantic-ai's `OpenRouterProvider`.
+- Anything else with no `api` → pydantic-ai's named provider for the same id
+  (`infer_provider_class` knows Groq, Mistral, xAI, Cerebras, Together, Cohere, Google,
+  Bedrock and more), if it can be built with the installed extras.
+- Otherwise the provider is listed as unsupported, with the reason, and Custom is the way
+  to reach it.
+
+A model's own `provider` override wins over its provider's, so the wire format and base URL
+are resolved per (provider, model). A model whose resolved `npm` is unsupported (OpenCode's
+Gemini models over `@ai-sdk/google`, while the google extra isn't installed) is shown
+disabled, with the reason. A base URL with `${VAR}` placeholders (Cloudflare's
+`.../accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1`) becomes a form field per placeholder. The
+remaining `env` name labels the API-key field (`NANO_GPT_API_KEY`). mcpelevator never reads
+those variables from its own environment.
+
+**The catalog only suggests.** models.dev is third-party data, and a base URL decides where
+a sealed API key is sent. So:
+
+- Adding a provider from the catalog copies its base URL, wire format and auth style into
+  the Provider row, where the admin sees and can edit them before saving. Runs use the row,
+  never the live catalog.
+- A model override resolves the same way. When a profile picks a model, the resolved base
+  URL and wire format are stored on the profile and shown, and runs use the stored values.
+  If the override's host differs from the provider's own, an admin must confirm, because the
+  provider's key would be sent there.
+- If a later sync changes a base URL or wire format that a row or profile copied, Settings
+  shows "models.dev now says ..." with Accept. Nothing changes until an admin accepts.
+- Catalog text (names, descriptions) is display data. The UI escapes it and it is never
+  placed in a prompt.
+- Catalog metadata never grants or removes a permission. It only filters and labels the
+  model picker.
+
+**Models are never hardcoded.** The model picker shows the union of the catalog's models for
+the provider and the provider's live listing. The listing goes through the SDK clients the
+extras already install (`AsyncOpenAI(...).models.list()`, `AsyncAnthropic(...).models.list()`)
+or `GET <base>/models`, and is cached for a few minutes with a refresh control. Where the
+provider lists, its listing decides what is available, and the catalog supplies the metadata.
+A listed model the catalog doesn't know is shown with unknown capabilities. By default the
+picker hides models with `tool_call: false` (a run needs tool calls) and those with `status:
+deprecated`, behind a "show all" toggle. A model id can always be typed by hand. There is no
+default model: a new profile or trigger has an empty model until one is chosen.
+
+**Capabilities and cost from the catalog.** `limit.context` is the window the run's history
+must fit, and `limit.output` caps each response's tokens. `reasoning_options` fill the
+profile's reasoning-effort choice, passed as pydantic-ai model settings. Where the catalog has
+no metadata, the profile takes typed limits and the **Test** action checks tool calls. A
+run's usage (pydantic-ai's input, output and cache tokens) times the model's `cost` gives an
+estimated cost per run, summed per trigger and schedule in their run history. It is labelled
+an estimate and is blank when the catalog has no cost. Token budgets remain the enforcement.
 
 **Test** sends a tiny tool-calling request to the chosen provider+model, through the same
 pydantic-ai model and provider a run would use, and reports: reachable,
@@ -425,9 +485,9 @@ trigger, never loosen them.
 **What reaches the model** — two settings:
 
 - *Provider locality* (per provider): `local` or `remote`, shown next to every provider in
-  Settings and the profile picker so it's clear where a run's data goes. Presets default
-  sensibly (Ollama, LM Studio, llama.cpp and vLLM `local`; hosted APIs `remote`); the admin can
-  change it (a vLLM on another network is `remote`).
+  Settings and the profile picker so it's clear where a run's data goes. It defaults
+  from the base URL's host: loopback, private (RFC 1918), link-local or `.local` → `local`,
+  anything else `remote`. The admin can change it (a vLLM on another network is `remote`).
 - *Result masking* (per profile, applied only when the profile's provider is `remote`):
   - `standard` (default): tool results go to the model as returned, except credentials (below).
   - `masked`: additionally, before a result is sent to the provider, log lines are passed
@@ -688,7 +748,8 @@ are recorded on the run.
 
 ### Settings and UI surfaces
 
-- **Settings → Agent** (admin): global switch, providers (add from preset, edit, Test),
+- **Settings → Agent** (admin): global switch, providers (add from the models.dev catalog
+  or Custom, edit, Test, accept catalog changes), the catalog URL and its last sync,
   profiles, concurrency cap, run retention, default approval timeout.
 - **Agent page** (or a tab under an existing page): triggers and schedules the user owns
   (admins see all), each with its run history.
@@ -698,7 +759,7 @@ are recorded on the run.
 
 ### Control plane API
 
-New routers under `/api/agent/*` (providers, models listing, test, profiles, triggers,
+New routers under `/api/agent/*` (catalog, providers, models listing, test, profiles, triggers,
 schedules, runs, run events stream, approvals), registered above the SPA catch-all.
 Provider/profile writes are admin-only via `policy`. Whether the agent's own configuration is
 exposed as control MCP tools (so an external agent can set up triggers) is the builder's call;
@@ -715,6 +776,10 @@ control MCP docs" convention.
   pydantic-ai lifts the cap. The fallback is to skip the extra and wrap FastMCP's own `Client`
   (over the same `httpx2.ASGITransport`) as a pydantic-ai toolset, a small `AbstractToolset`
   subclass of ours.
+- **models.dev is a live third-party document.** Its shape can change and its content is
+  community-edited. It is read through models that ignore unknown fields and skip invalid
+  items, the last good copy is kept, and it only ever suggests (see Providers). If it goes
+  away, the setting points at a copy, or Custom providers carry on without it.
 - **pydantic-ai releases near-daily.** It is pinned exactly, and a bump is a PR that runs the
   agent tests, including approve/deny across a restart from stored JSON.
 - **The Sigstore trust root is offline.** Verification uses the trust root that ships with
@@ -730,6 +795,7 @@ control MCP docs" convention.
   inside the container on request.
 - The Local model's choices come from a small registry in its own repository, not the code.
 - As many providers as possible, including NanoGPT and OpenCode Zen.
+- Provider and model metadata come from models.dev.
 - No hardcoded model lists.
 - Role-based controls on what the agent can do.
 - The agent can do anything the control MCP can.
@@ -742,7 +808,7 @@ control MCP docs" convention.
 ## Calls made in this design (not yet confirmed by the operator)
 
 - Data exposure defaults: `standard` masking, `withhold` credentials, `allow` plain values;
-  provider locality defaulted per preset. (The operator chose that these are admin/user
+  provider locality defaulted from the base URL's host. (The operator chose that these are admin/user
   settings rather than fixed rules; the defaults are my call.)
 
 - Packages: `pydantic-ai-slim[openai,anthropic,mcp]`, pinned exactly, for models,
@@ -751,6 +817,10 @@ control MCP docs" convention.
   registry repo, `pydantic-evals` drives the tool-calling check. LiteLLM, any-llm and the
   OpenAI Agents SDK were weighed and not chosen (Approaches considered).
 - Three wire formats; Bedrock/Vertex deferred.
+- models.dev: fetched daily into a cache, behind the `agent_model_catalog_url` setting; it
+  only suggests base URLs, which are copied on add and changed only when an admin accepts; an
+  override to another host needs an admin; the picker hides non-tool-calling and deprecated
+  models by default; cost is a displayed estimate, not a budget.
 - Admins own providers and profiles; members use visible profiles.
 - Global agent switch off by default; a per-user agent flag.
 - Tier ceiling from the existing tool annotations; destructive tools need confirmation by
@@ -789,7 +859,10 @@ control MCP docs" convention.
   across a restart gets a fresh credential when it resumes.
 - Whether to adopt pydantic-ai's `mcp` extra or wrap FastMCP's `Client` as a toolset (see
   Dependency risks).
-- The exact preset list and each preset's model-listing response shape.
+- The exact entries of the `npm` → wire format table, and which of pydantic-ai's named
+  providers build with the installed extras.
+- Whether provider logos (`https://models.dev/logos/<id>.svg`) are mirrored and served
+  same-origin, or left out.
 - SSE event schema for the chat stream.
 - Table layout (one table vs. two for triggers/schedules; whether tool calls are also kept
   as rows beside the history JSON, for the run view and retention).
