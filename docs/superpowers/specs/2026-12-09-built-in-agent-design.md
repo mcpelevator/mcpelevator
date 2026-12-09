@@ -260,11 +260,22 @@ mcpelevator refuses a version it doesn't know.
 - **No rollback, no freeze.** The signed document carries a `sequence` that every published
   version increases, and an `expires_at` (90 days after the build; the maintainer re-signs,
   and the registry's weekly CI run fails three weeks ahead as the reminder).
-  mcpelevator refuses a registry whose sequence is lower than the cached copy's, so a
-  replayed older file can't bring back a withdrawn entry, and the cached copy is only ever
-  replaced by a newer verified one. Past `expires_at` (a blocked or stale fetch), nothing new
-  can be downloaded; models already downloaded keep working. Changing the registry URL or
-  key in Settings is the one thing that resets the sequence.
+  mcpelevator refuses a registry whose sequence is below its **floor**, so a replayed older
+  file can't bring back a withdrawn entry. The floor is the higher of two values:
+  - the highest sequence this instance has accepted for that public key, kept in the
+    database (not in the cache, so clearing the cache or `<data_dir>/local-model/` doesn't
+    lower it, and switching the URL to a mirror of the same key doesn't either);
+  - for the default key only, a minimum sequence embedded in each mcpelevator release and
+    raised when one ships. A fresh install or a wiped database therefore starts at the
+    registry as it stood at that release, not at zero.
+
+  The cached copy is only ever replaced by a newer verified one. Past `expires_at` (a blocked
+  or stale fetch), nothing new can be downloaded; models already downloaded keep working. A
+  different public key (a fork or company registry) is a different lineage: its floor starts
+  at zero, so its first fetch trusts any unexpired document signed by that key. That is stated
+  in Settings when the key is changed, and `expires_at` bounds how old that document can be.
+  Withdrawing a model therefore also means releasing mcpelevator with a raised floor when
+  the withdrawal is urgent.
 - **Withdrawal.** An entry the newer registry drops or marks `withdrawn` (with a reason) can't
   be downloaded. If it's already downloaded, the Local model refuses to start it and shows
   the reason; the admin removes it or picks another model.
@@ -594,8 +605,8 @@ control MCP docs" convention.
 - Enforcement off: runs act as the local admin, matching the rest of the control plane.
 - 30-day default run retention.
 - Local model: llama.cpp `llama-server` as the engine, pinned in code; argv built only by
-  mcpelevator from typed registry fields; a signed registry with a rising `sequence` and an
-  `expires_at`
+  mcpelevator from typed registry fields; a signed registry with a rising `sequence` (floor kept in the
+  database per key, plus a release-embedded minimum for the default key) and an `expires_at`
   (maintainer-held Ed25519 key) verified by its own CI; loopback with a per-process key,
   start on demand, 10-minute idle stop, thread cap and `nice`, one request at a time.
 
