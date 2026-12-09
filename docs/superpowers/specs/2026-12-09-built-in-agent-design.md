@@ -1,0 +1,378 @@
+# Built-in agent design
+
+## Intent
+
+mcpelevator gets a built-in AI agent that can do anything the built-in control MCP can do
+(install, start, stop, restart and reconfigure servers, read logs, run diagnostics, manage
+groups, tokens, users and settings, search the catalog, call a hosted server's tools), driven
+by a model the operator connects to over an AI API. mcpelevator never runs the model itself:
+it connects to vLLM, NanoGPT, OpenCode Zen, OpenRouter, Ollama, OpenAI, Anthropic and as many
+other providers as possible.
+
+The agent is used three ways:
+
+- **Chat.** A chat panel that can be opened from any page of the SPA.
+- **Event triggers.** The agent runs on its own when something happens to the instance (a
+  server fails, goes unhealthy, a config changes...).
+- **Schedules.** Cron-style runs ("every morning, check health and summarize problems").
+
+What the agent may do is governed by role-based controls, and an unattended run that wants to
+change something follows the rule the operator chose: **the trigger's pre-authorized tool set
+runs without asking; anything outside it pauses for approval instead of failing.**
+
+## Goals
+
+- One agent, three entry points (chat, event trigger, schedule), all producing the same kind
+  of persisted **Agent run**: a conversation with its tool calls, readable in the chat panel.
+- Every tool the control MCP exposes is available to the agent, and nothing else.
+- The agent never exceeds the permissions of the user it acts for. All its tool calls pass
+  through the same `/api` routes and `policy` checks as the UI and the control MCP.
+- Role-based limits on top of that ceiling: per-profile tool tier, allow/deny lists, and which
+  calls need a confirmation.
+- Maximum provider coverage by configuration, not code: a provider is a preset (data), and
+  three wire formats cover nearly every provider.
+- Runs survive a restart, including a run paused for approval.
+
+## Non-goals
+
+- Running a model inside the container (vLLM, llama.cpp, a small CPU model). A free local
+  option is reached by pointing a provider at Ollama/LM Studio/vLLM elsewhere. A "super low
+  stakes" bundled model can be revisited later; it is out of v1.
+- Hardcoded model lists, a default model, or a per-model capability table anywhere in the
+  code.
+- Native cloud-auth-only providers (AWS Bedrock with SigV4, Vertex AI with service accounts)
+  in v1. They are reachable through OpenRouter or a LiteLLM proxy and can be a fourth wire
+  format later.
+- New tools beyond the control MCP's. The agent's power grows when the control MCP's does.
+- Isolation. Like the rest of mcpelevator, this is authorization, not isolation.
+
+## Anti-goals (a failure even if it works)
+
+- The agent can do something its user couldn't do in the UI.
+- An unattended run silently performs a change outside its trigger's pre-authorized set.
+- A provider API key, a sealed server secret or a control credential appears in a run
+  transcript, a log line, or a response to the browser.
+- A crash-looping server spawns an unbounded number of agent runs (cost and noise storm).
+- Adding a provider requires writing code; using a new model requires an mcpelevator release.
+
+## Constraints
+
+- Backend dependencies stay lean (lockfile-driven, `uv lock`). Provider adapters are written
+  on `httpx`, already a dependency. No agent framework.
+- SQLite is the source of truth. Agent configuration and runs are DB rows.
+- `principal.resolve` is the ONE place WHO is resolved; `policy` is the ONE place WHAT is
+  allowed. The agent adds no parallel rule set for the control plane; its own extra limits
+  (tiers, allow/deny, confirmations) are enforced in one agent-side gate.
+- Secrets follow `sealed.py`: provider API keys are sealed, masked as `<hidden>`, `<hidden>`
+  sent back keeps them, and they are decrypted in exactly one place (the provider client).
+- Debug mode logs pass through `debug.scrub`; never log a usable credential.
+- Svelte 5 runes; shared components rather than per-page copies; UI copy uses `GLOSSARY.md`
+  terms (add **Agent**, **Agent profile**, **Agent run**, **Agent trigger**, **Provider**,
+  **Approval** to it).
+- A new meaning for an existing control MCP tool, or a new tool, keeps the control MCP's
+  descriptions and `INSTRUCTIONS` current — the agent sees exactly those descriptions as its
+  tool docs, the same as an external agent.
+- Prompt injection is real here: server logs, catalog entries, repository READMEs and
+  `call_server_tool` results are untrusted text the model reads. The pre-authorized set and
+  approvals are the mitigation; the design must not rely on the model ignoring instructions
+  in tool output.
+
+## Approaches considered
+
+1. **In-process agent in the control plane with our own small provider adapters (chosen).**
+   A `backend/app/agent/` package runs agent loops as asyncio tasks in the control-plane
+   process; runs and approvals are SQLite rows; tools are the control MCP's, called
+   in-process under the run's identity so the `/api` + `policy` path is reused; three wire
+   formats on `httpx`. No new dependencies; we own the adapters and their per-backend quirks.
+2. **Same, with pydantic-ai as the model layer.** More native providers out of the box and
+   built-in approval-deferred tools, but a large, fast-moving dependency in a deliberately
+   lean backend, and its message model would need converting to persist and resume runs.
+3. **A separate agent process speaking to `/api/mcp` over HTTP.** Fault isolation and exact
+   parity with external agents, but needs a new short-lived user-bound credential per run,
+   IPC for streaming and approvals, and buys little because agent loops are I/O-bound.
+
+The operator chose 1, with a provider registry for breadth (below).
+
+## Design
+
+### Providers
+
+A **Provider** is a configured connection to an AI API: a name, a preset (or "custom"), a
+base URL, a wire format, an auth style, a sealed API key (optional: local servers often need
+none), and optional extra headers (sealed per key like server headers).
+
+**Wire formats** (one adapter each, `backend/app/agent/providers/`):
+
+- `openai_chat` — OpenAI Chat Completions with `tools`/`tool_calls`, streaming. Covers vLLM,
+  NanoGPT, OpenCode Zen's unified endpoint, OpenRouter, Groq, Together, Fireworks, DeepSeek,
+  Mistral, xAI, Cerebras, DeepInfra, Gemini's OpenAI-compatible endpoint, Ollama, LM Studio,
+  llama.cpp server, a LiteLLM proxy, and OpenAI itself.
+- `anthropic_messages` — Anthropic Messages with `tool_use`/`tool_result`, streaming. Covers
+  Anthropic and Anthropic-compatible endpoints (e.g. OpenCode Zen's `/zen/v1/messages`).
+- `openai_responses` — OpenAI Responses API with function tools. Covers OpenAI's newer API and
+  providers that route some models there (OpenCode Zen GPT models, NanoGPT).
+
+Adapters translate between one internal message/tool-call model (what runs persist) and the
+wire format, and normalize usage (input/output tokens) and stop reasons.
+
+**Auth styles:** `bearer` (`Authorization: Bearer`), `x-api-key` (Anthropic), `api-key`
+header (Azure OpenAI), `none`, plus arbitrary extra headers.
+
+**Presets** are data: one entry per provider with display name, default base URL, wire
+format, auth style, and how to list models (path + response shape). They live in one module
+(`agent/presets.py`), one entry per provider, like catalog sources are one module + one line.
+v1 ships roughly 25 presets, including vLLM, NanoGPT, OpenCode Zen, OpenRouter, Ollama, LM
+Studio, llama.cpp, LiteLLM proxy, OpenAI, Anthropic, Gemini (OpenAI-compatible), Groq,
+Together, Fireworks, DeepSeek, Mistral, xAI, Cerebras, DeepInfra and Azure OpenAI, plus
+**Custom (OpenAI-compatible)**, **Custom (Anthropic-compatible)** and **Custom (OpenAI
+Responses)**. Preset base URLs must be checked against the provider's live docs when written
+(sources disagree for NanoGPT's host and for which OpenCode Zen endpoint serves Claude);
+every preset field stays editable on the provider.
+
+**Models are never hardcoded.** The model picker loads the provider's model list live
+(`GET <base>/models` or the preset's listing path), cached for a few minutes with a refresh
+control, and always allows typing a model id by hand (for providers that don't list, or list
+wrongly). There is no default model: a new profile or trigger has an empty model until one is
+chosen. Capabilities (tool calling, context length) come from the provider's listing metadata
+when it carries them (OpenRouter's `supported_parameters`, for example) and otherwise from the
+**Test** action.
+
+**Test** sends a tiny tool-calling request to the chosen provider+model and reports: reachable,
+authenticated, model exists, tool calls work. A failure names the likely cause (for vLLM: not
+started with `--enable-auto-tool-choice` and a `--tool-call-parser`). Test never stores
+anything.
+
+Provider calls go out from the control plane with no caller headers forwarded, with timeouts,
+and honor the container's proxy settings like other outbound `httpx` calls.
+
+### Agent profiles
+
+An **Agent profile** is a named, reusable configuration: provider, model, system prompt
+(appended to a fixed base prompt that describes mcpelevator and the tool rules), sampling
+options (temperature, max output tokens, and a free-form JSON object of extra request
+parameters passed through verbatim — this is where vLLM/OpenRouter-specific options such as
+`top_k`, `repetition_penalty`, `reasoning` or provider routing go), and limits (max steps per
+run, max total tokens per run, wall-clock timeout).
+
+Its **tool policy**:
+
+- **Tier ceiling**, derived from the annotations every control MCP tool already carries:
+  `read` (`_READ`), `add` (`_ADD`), `write` (`_WRITE`), `destructive` (`_DESTRUCTIVE`). A
+  profile at `add` can use read and add tools only.
+- **Allow / deny lists** by tool name, applied after the tier (deny wins).
+- **Host-code calls**: calls that make the host execute something are classified apart from
+  their annotation tier, because they are where prompt injection from a catalog entry or a
+  README would land: `create_server`, `update_server`, `clone_server`, `import_servers`,
+  `install_from_catalog` and `install_from_repository` when the call sets or changes a
+  local-runner or `docker` launch field (`command`, `args`, `runner`, `repo_url`,
+  `post_clone_script`, `health_check_command`, image). The gate inspects the arguments to
+  decide. (These tools are `_ADD`/`_WRITE`, so a name-only tier would leave them unconfirmed.)
+- **`call_server_tool`** is a gateway to every tool on every hosted server, so its policy is
+  keyed on (server, tool), not the name alone: a profile allows it per server (or per server +
+  tool), and it is in no tier by default. The built-in `mcpelevator` server is never a valid
+  target, so a deny list can't be bypassed by calling a control tool through it.
+- **Confirm set**: calls that need a human yes before they run, defaulting to every
+  `destructive` tool and every host-code call. Every confirmation, in chat or unattended, is
+  an Approval (below); in chat it shows inline in the run, so a closed drawer just leaves the
+  run paused with a badge.
+
+Tools outside the profile's policy are not offered to the model at all (not listed), and are
+refused if the model calls one anyway.
+
+Admins create providers and profiles. Each profile has a visibility: admins only, or all users
+with the agent enabled. Members use profiles; they don't see provider API keys or base URL
+headers.
+
+### RBAC: the run's identity
+
+Every run acts **as a user**: the person chatting, or the owner of the trigger/schedule
+(`owner_id`, NULL = admin-owned, same convention as `Server.owner_id`). The run's tool calls
+go to the control MCP's tool implementations, which call `/api` in-process; they must resolve
+to that user through `principal.resolve`, so visibility, the local-runner permission, member
+token-scope limits and every other `policy` predicate apply unchanged. The effective
+permission is the intersection of (the user's permissions) ∩ (the profile's tool policy) ∩
+(for triggers, the pre-authorized set, with approval as the escape hatch).
+
+Switches, mirroring the control MCP's:
+
+- A global **agent** runtime setting (off by default).
+- A per-user `User.agent` flag (admin-set, like `local_runners` and `control_mcp`).
+- Both are checked at the start of every run and before every tool call, so turning the agent
+  off stops runs in progress at their next step.
+
+A user deleted or deactivated stops their runs and disables their triggers.
+
+**Enforcement off.** When control-plane enforcement is off, `principal.resolve` resolves
+every request to the synthetic local admin, and the UI is admin for everyone. The agent
+follows the same model rather than adding a branch ahead of the enforcement check: runs act
+as admin, the per-user flag doesn't apply, and the global switch and the profile/trigger
+policies still do. Triggers keep their `owner_id`, so turning enforcement on restores
+per-owner behaviour without migration.
+
+### Agent runs
+
+An **Agent run** row: id, origin (`chat` / `trigger` / `schedule`), user it acts as, profile
+(snapshotted: provider id, model, policy and limits copied at start so editing a profile
+doesn't change a run mid-way), status (`running`, `awaiting_approval`, `succeeded`,
+`failed`, `cancelled`, `timed_out`, `stopped_by_limit`), created/finished times, token usage
+totals, the triggering event (for trigger runs), and the page context (for chat). Messages and
+tool calls are child rows in the internal message model.
+
+Runs execute as asyncio tasks owned by an agent supervisor in the control plane. On boot,
+runs that were `running` are marked failed with "interrupted by restart" (a model call in
+flight can't be resumed); runs `awaiting_approval` stay paused and resume when answered.
+
+Concurrency limits: a global cap on concurrently running runs, and at most one active run per
+trigger per server. Retention: a runtime setting for how long finished runs are kept
+(default 30 days), swept like usage buckets.
+
+Transcripts store tool arguments and results as returned by the control MCP, which already
+never returns sealed values. They are scrubbed with `debug.scrub` before storage as a second
+line of defence. Provider API keys never enter the transcript.
+
+### Chat panel
+
+A drawer that opens from any page: a header button, the command palette, and a keyboard
+shortcut. One shared component mounted in the root layout. It shows the user's conversations
+(their chat runs) and the runs of triggers they own, lets them pick a profile visible to them,
+and streams the agent's text and each tool call (name, arguments, result, collapsed by
+default) as it happens. The run continues on the backend if the drawer closes, the page
+changes or the tab closes; reopening shows the current state.
+
+**Page context.** The panel sends the current route as context (e.g. server id on
+`/server/<id>`, group name on a group page, the Activity item selected), added to the run as
+a short system note, so "why did this fail?" means this server.
+
+Confirmations in chat appear inline as an action card naming the tool and its arguments with
+**Approve** / **Deny**. A user can also **Stop** a running run.
+
+Streaming: SSE from the backend, the same pattern the logs route uses, carrying run events
+(text deltas, tool call started/finished, status changes). The stream is read-only; the
+backend run is the source of truth.
+
+### Event triggers
+
+An **Agent trigger**: name, owner, profile, instruction (the prompt), enabled flag, an event
+filter, a **pre-authorized tool set**, and a cooldown.
+
+**Event source: the lifecycle journal** (`lifecycle/store.py`). It already records every
+server state transition (including `recovered`), config saves, and token/user changes, in
+order with a cursor. The agent supervisor keeps its own cursor (a row like
+`SubscriberDelivery`) and reads new events after each append, so a restart neither drops nor
+repeats an event. A trigger's filter matches on event kind (transition / config / access),
+target state (`failed`, `unhealthy`, `stopped`, `idle`, `running`, and the journal's
+`recovered` kind), and scope: one server, a group's
+members, or any server the owner can see (visibility is checked through `policy`, so a member's
+trigger never sees an admin's server). The matched event is given to the run as structured
+context.
+
+**Storm control:** per-trigger cooldown (default 10 minutes) per server, at most one active
+run per trigger per server, and the global concurrency cap. Events caused by an agent run's
+own actions still go into the journal; the cooldown stops a trigger re-firing on its own
+restart. Events that arrive during a cooldown are coalesced into a count passed to the next
+run.
+
+**Pre-authorized tool set:** a subset of the profile's allowed tools that the trigger's runs
+may call without asking. A call inside the profile's policy but outside this set pauses the
+run as an Approval. A call outside the profile's policy is refused. This is the operator's
+chosen rule: pre-authorized per trigger, approval as the backstop.
+
+### Schedules
+
+An **Agent schedule** is the same as a trigger with a schedule instead of an event filter:
+standard 5-field cron in a chosen time zone, plus the same profile, instruction,
+pre-authorized set and owner. A missed fire (instance down) runs once at startup if it was
+missed by less than a grace period, otherwise skipped and noted. Triggers and schedules can
+share one table with a `kind` column; the builder's call.
+
+### Approvals
+
+When an unattended run reaches a call that needs one, it records an **Approval** (run, tool,
+arguments, requested at, expires at) and the run moves to `awaiting_approval`. Approvals show:
+
+- in the chat panel (a badge count and the action card in the run),
+- in the Activity feed as a new category,
+- through an optional **agent webhook** (its own URL + token setting, its own payload
+  carrying `kind`, run, trigger, tool and arguments summary), so an operator can be notified
+  at 3am. The existing lifecycle webhook is left untouched: its documented payload has no
+  `kind` and only carries server transitions, so mixing approvals into it would break
+  receivers. The agent webhook reuses `lifecycle/delivery.py`'s retry/backoff code.
+
+Who may answer: the run's user, or any admin. **Approve** runs the call and the loop
+continues; **Deny** returns a refusal to the model as the tool result and the loop continues
+(the model can report or try something else). An approval expires after a configurable
+timeout (default 24 hours) and is treated as Deny. The approver and decision are recorded on
+the run.
+
+### Settings and UI surfaces
+
+- **Settings → Agent** (admin): global switch, providers (add from preset, edit, Test),
+  profiles, concurrency cap, run retention, default approval timeout.
+- **Agent page** (or a tab under an existing page): triggers and schedules the user owns
+  (admins see all), each with its run history.
+- **User editor**: the per-user agent flag.
+- **Activity**: agent runs started by triggers/schedules and approvals requested/answered.
+- **Chat drawer**: as above.
+
+### Control plane API
+
+New routers under `/api/agent/*` (providers, models listing, test, profiles, triggers,
+schedules, runs, run events stream, approvals), registered above the SPA catch-all.
+Provider/profile writes are admin-only via `policy`. Whether the agent's own configuration is
+exposed as control MCP tools (so an external agent can set up triggers) is the builder's call;
+if it is, the agent's runs must not be able to edit their own profile, trigger, approvals, or
+the agent switches (no self-escalation), and those tools follow the "a new tool updates the
+control MCP docs" convention.
+
+## Decided by the operator
+
+- The agent connects to AI APIs only; mcpelevator does not run a model (a bundled tiny model
+  may be revisited later).
+- As many providers as possible, including NanoGPT and OpenCode Zen.
+- No hardcoded model lists.
+- Role-based controls on what the agent can do.
+- The agent can do anything the control MCP can.
+- A chat panel that can be opened from any page.
+- Event triggers and schedules, in addition to chat.
+- Unattended runs: pre-authorized per trigger, with approval as the backstop.
+- Approach 1: in-process agent, own adapters, provider registry.
+
+## Calls made in this design (not yet confirmed by the operator)
+
+- Three wire formats; Bedrock/Vertex deferred.
+- Admins own providers and profiles; members use visible profiles.
+- Global agent switch off by default; a per-user agent flag.
+- Tier ceiling from the existing tool annotations; destructive tools need confirmation by
+  default.
+- Profile snapshot per run; `running` runs fail on restart, paused runs survive.
+- Triggers built on the lifecycle journal with their own cursor; 10-minute default cooldown.
+- Approvals: run's user or any admin; 24-hour default expiry treated as Deny; notified through
+  the chat badge, the Activity feed and an optional separate agent webhook (the lifecycle
+  webhook contract is unchanged).
+- Host-code calls confirmed by default, decided by inspecting arguments.
+- `call_server_tool` allowed per (server, tool); the built-in server is never a target.
+- Chat confirmations are Approvals, so they survive a closed drawer.
+- Enforcement off: runs act as the local admin, matching the rest of the control plane.
+- 30-day default run retention.
+
+## Left to the builder
+
+- How the run's identity reaches `principal.resolve` for in-process tool calls. The control
+  MCP's tools read the caller's headers from `get_http_request()`, so they need a real
+  (ASGI) request: e.g. the agent acts as an MCP client of `/api/mcp` over
+  `httpx.ASGITransport` with a run-scoped credential. Whatever the mechanism, it must resolve
+  in `principal.resolve`, be unusable from outside the process, die with the run, and carry
+  exactly the user's identity. It must not depend on the control MCP's own global/per-user
+  switches (the agent has its own), and the outer gate must not reject it when the control
+  MCP is disabled for external clients (`_Gate._authorize` 404s today when the built-in
+  server is disabled or absent, e.g. `MCPE_CONTROL_MCP=false`). A run paused for approval
+  across a restart gets a fresh credential when it resumes.
+- The internal message model and how each adapter maps streaming tool-call deltas.
+- The cron parser (a small in-house parser or a dependency, weighed against the lean-deps
+  constraint).
+- The exact preset list and each preset's model-listing response shape.
+- SSE event schema for the chat stream.
+- Table layout (one table vs. two for triggers/schedules; messages as rows vs. JSON).
+- Whether agent configuration is also exposed as control MCP tools (see above).
+- ADR: record "agent runs act as a user through the existing `/api` + `policy` path" and
+  "triggers read the lifecycle journal" as `docs/adr/0006-*.md`.
