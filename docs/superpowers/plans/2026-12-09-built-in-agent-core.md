@@ -408,7 +408,7 @@ def test_placeholders_and_fill():
     - `timeout=httpx2.Timeout(120, connect=10)` and `trust_env=True` (the container's proxy).
     - Unsealed extra headers. For `auth_style="api-key"`, an `api-key` header carrying the key.
     - No caller headers, ever.
-  - `def build_model(provider: AgentProvider, model: str, *, wire: str | None = None, base_url: str | None = None) -> pydantic_ai.models.Model`. This is the ONLY place a provider API key is unsealed.
+  - `def build_model(provider: AgentProvider, model: str, *, wire: str | None = None, base_url: str | None = None) -> pydantic_ai.models.Model`. This and `redact` below are the only places a provider API key is unsealed, both in this module.
     - `openai_chat` → `OpenAIChatModel(model, provider=OpenAICompatibleProvider(base_url=…, api_key=…, http_client=…))`.
     - `openai_responses` → `OpenAIResponsesModel` with the same provider type.
     - `anthropic_messages` → `AnthropicModel(model, provider=AnthropicProvider(api_key=…, base_url=…, http_client=…))`.
@@ -417,6 +417,7 @@ def test_placeholders_and_fill():
     - `AsyncOpenAI(...).models.list()` for the OpenAI wires, `AsyncAnthropic(...).models.list()` for Anthropic.
     - Cached per `(provider.id, provider.updated_at)` for `LISTING_TTL_S = 300`. `refresh=True` bypasses the cache.
     - A provider that can't list returns `[]` and records the reason in `last_listing_error(provider_id) -> str | None`.
+  - `def redact(provider: AgentProvider, text: str) -> str`. Replaces, by value, the provider's unsealed key and every unsealed header value (each at least 4 characters) with `<hidden>`, then applies `debug.scrub`. Unconditional: it never depends on `debug.scrub` recognizing a key's shape or field name. Every provider-facing error path uses it, never `debug.scrub` alone: `TestReport.error`, `last_listing_error`, and `_execute`'s failure path (the run's `error` and the streamed status event, Task 13).
   - `@dataclass class TestReport`: `reachable: bool`, `authenticated: bool | None`, `model_exists: bool | None`, `tool_calls: bool | None`, `error: str | None`, `hint: str | None`.
   - `async def test(provider: AgentProvider, model: str, *, wire=None, base_url=None) -> TestReport`:
     - Runs a pydantic-ai `Agent` with one tool, `ping() -> "pong"`, instructions "Call the ping tool once, then reply with the word done.", and `UsageLimits(request_limit=3)`.
@@ -426,7 +427,7 @@ def test_placeholders_and_fill():
       - 404 → `model_exists=False`.
       - A 400 whose body mentions `tool` → `tool_calls=False`, with the hint "vLLM: start it with --enable-auto-tool-choice and a --tool-call-parser".
       - A reply without a ping call → `tool_calls=False`.
-    - `error` is `debug.scrub`bed. Test stores nothing.
+    - `error` goes through `redact(provider, …)`. Test stores nothing.
 
 - [ ] **Step 1: Write the failing tests.** Use `httpx2.MockTransport` behind `http_client`, monkeypatched to inject the transport.
 
@@ -445,6 +446,10 @@ async def test_build_model_sends_the_key_only_to_the_base_url(sealed_provider, c
     req = capture.last
     assert req.url.host == "llm.example" and req.headers["authorization"] == "Bearer sk-test"
     assert "x-mcpe" not in " ".join(req.headers.keys())
+
+async def test_test_error_hides_a_bare_echoed_key(provider_with_key("plainkey0123456789"), mock_500_body({"echo": "plainkey0123456789"})):
+    report = await providers.test(provider, "m")
+    assert "plainkey0123456789" not in (report.error or "") and "<hidden>" in report.error
 
 async def test_test_reports_bad_key(provider_401):
     r = await providers.test(provider_401, "m1")
@@ -997,7 +1002,7 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
 **Interfaces:**
 - Consumes: Tasks 5, 8–12.
 - Produces, in `events.py`:
-  - `class RunEvents`: `subscribe(run_id) -> asyncio.Queue`, `unsubscribe(run_id, q)`, `publish(run_id, event: dict) -> None`, non-blocking (a full queue drops that subscriber). The queue size is `256`.
+  - `class RunEvents`: `subscribe(run_id) -> asyncio.Queue`, `unsubscribe(run_id, q)`, `publish(run_id, event: dict) -> None`, non-blocking. The queue size is `256`. A full queue drops that subscriber, and the drop is announced: `publish` empties the queue and puts the `OVERFLOW` sentinel in it. The events route ends the response when it reads `OVERFLOW`, so the browser's stream errors and Task 18's reconnect starts again from a fresh snapshot, rather than a heartbeat-only stream hiding the lost events.
   - The SSE event schema. Every event has `"type"`, `"epoch"` (a random id chosen once per process at import) and `"seq"` (a per-run monotonically increasing int, starting at 1 in each epoch). The types:
     - `{"type": "snapshot", "run": RunOut, "reveals", "epoch", "seq"}`: always first on connect. `reveals` lists the unacknowledged credential reveals for the run's own user, `[]` for anyone else. Its `seq` is the watermark: the last event already folded into `run`. A client treats every snapshot as a new baseline (`lastSeq = snapshot.seq`, epoch replaced), so a reconnect after a backend restart, where seq starts over, is never discarded.
     - `{"type": "status", "status", "error"}`
@@ -1042,7 +1047,7 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
        - `TimeoutError` → `timed_out`.
        - `CancelledError` → `cancelled` (re-raise after writing).
        - `gate.AgentStopped` → `cancelled` with its reason.
-       - Anything else → `failed` with `debug.scrub(str(exc))[:500]`.
+       - Anything else → `failed` with `providers.redact(provider, str(exc))[:500]` (Task 5).
        - Publish `status` each time. The history so far is stored on every exit path.
        - Unsealing a provider key happens only inside `build_model`.
 
@@ -1093,10 +1098,10 @@ def test_an_unacknowledged_reveal_expires(member_client, run_with_one_reveal, fr
     frozen_clock.advance(minutes=16); client.portal.call(sup._sweep)
     assert first_event(member_client, run_with_one_reveal.id)["reveals"] == []
 
-def test_provider_error_echoing_the_key_is_scrubbed(client, provider_with_key("sk-live-ABCDEF0123456789"), profile_on_it):
-    raise_from_model(ModelHTTPError(500, "m", body={"echo": "Authorization: Bearer sk-live-ABCDEF0123456789"}))
+def test_provider_error_echoing_the_key_is_scrubbed(client, provider_with_key("plainkey0123456789"), profile_on_it, captured_events):
+    raise_from_model(ModelHTTPError(500, "m", body={"echo": "plainkey0123456789"}))  # no credential shape, no secret-named field
     row = wait_status(start(...).id, "failed")
-    assert "sk-live-ABCDEF0123456789" not in (row.error or "") and "sk-live-ABCDEF0123456789" not in row.history
+    assert "plainkey0123456789" not in (row.error or "") + row.history + json.dumps(captured_events.all())
 
 def test_concurrency_cap(client, profile, set_setting(agent_max_concurrent_runs=1)):
     scripted(sleep(5)); start(...)
@@ -1138,13 +1143,22 @@ def test_fit_window_trims_the_oldest_results_first():
     assert "trimmed to fit" in dump(out)[0] and "B" * 100 in dump(out)[1]
     assert runs.fit_window(1000)(ctx(input_tokens=500), msgs) == msgs
 
+def test_a_stalled_subscriber_is_told_it_was_dropped():
+    ev = RunEvents(); q = ev.subscribe("r")
+    for n in range(300): ev.publish("r", {"type": "text", "delta": str(n)})
+    assert q.get_nowait() is events.OVERFLOW and q.empty()
+
+def test_events_route_closes_on_overflow(member_client, running_run, stalled_reader):
+    flood(running_run, 300)
+    assert stream_ended(member_client, running_run.id)  # the response finished, no more pings
+
 def test_retention_sweep_deletes_old_finished_runs(client):
     insert_run(status="succeeded", finished_at=days_ago(31)); insert_run(status="succeeded", finished_at=days_ago(1))
     client.portal.call(client.app.state.agent._sweep)
     assert count_runs() == 1
 ```
 
-If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the gap. Then also scrub the provider row's own unsealed key by value inside `_execute`'s failure path (`str.replace(key, "<hidden>")`, done in `providers.py`, since that is where the key is in hand: expose it as `providers.redact(provider, text) -> str`).
+`_execute`'s failure path builds the run's `error` with `providers.redact(provider, str(exc))[:500]`, never `debug.scrub` alone: the test's key has no shape or field name the scrubber would recognize.
 
 - [ ] **Step 2: Run them.** Expected: FAIL.
 - [ ] **Step 3:** Implement `events.py` and `runs.py`, and wire them into the lifespan.
