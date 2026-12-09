@@ -215,6 +215,50 @@ Admins create providers and profiles. Each profile has a visibility: admins only
 with the agent enabled. Members use profiles; they don't see provider API keys or base URL
 headers.
 
+### Data exposure (operator's choice)
+
+What the model sees, and what the agent may write in plain text, are settings rather than
+fixed rules. Admins set them; a trigger or schedule owner may tighten them for their own
+trigger, never loosen them.
+
+**What reaches the model** — two settings:
+
+- *Provider locality* (per provider): `local` or `remote`, shown next to every provider in
+  Settings and the profile picker so it's clear where a run's data goes. Presets default
+  sensibly (Ollama, LM Studio, llama.cpp and vLLM `local`; hosted APIs `remote`); the admin can
+  change it (a vLLM on another network is `remote`).
+- *Result masking* (per profile, applied only when the profile's provider is `remote`):
+  - `standard` (default): tool results go to the model as returned, except credentials (below).
+  - `masked`: additionally, before a result is sent to the provider, log lines are passed
+    through the server's own secret-value hiding (`sealed`'s stream hiding) plus
+    `debug.scrub`, and plain env/header values are replaced with `<value withheld>` (keys stay
+    visible). The UI states the trade-off: the agent diagnoses failures less well, because the
+    log tail is usually the answer.
+
+**Credentials** — per profile:
+
+- `withhold` (default): credential-minting tools (`create_token`, `create_user_credential`,
+  and any tool the classification flags as returning a credential) run, but the model receives
+  "credential created, shown to the user"; the plaintext goes only to the chat panel (shown
+  once, like the UI's token dialog) and is never stored in the transcript.
+- `disabled`: those tools are not offered to the model at all.
+
+There is no setting that sends a minted credential to the model.
+
+**Plain values the agent writes** — per profile:
+
+- `allow` (default): the agent may write plain (non-secret) env values, headers and scripts,
+  and approvers see them in full (see Approvals).
+- `secret_only`: every env value and header value the agent writes is sealed (treated as if
+  listed in `secret_env`); scripts and commands stay visible because an approver must read
+  them to judge them. Approvers then never see an env value the model wrote, at the cost that
+  those values can't be read back later in the UI either.
+
+All three are part of the profile snapshot a run takes at start, so changing them never
+changes a run mid-way. Tests cover each mode, including that `withhold` keeps the plaintext
+out of the provider request and the stored transcript, and that `masked` applies only to
+`remote` providers.
+
 ### RBAC: the run's identity
 
 Every run acts **as a user**: the person chatting, or the owner of the trigger/schedule
@@ -414,6 +458,9 @@ control MCP docs" convention.
 
 ## Decided by the operator
 
+- What reaches the model, credential handling, and whether the agent may write plain values
+  are choices the admin (and, tighter only, the trigger owner) makes, not fixed rules.
+
 - The agent connects to AI APIs only; mcpelevator does not run a model (a bundled tiny model
   may be revisited later).
 - As many providers as possible, including NanoGPT and OpenCode Zen.
@@ -426,6 +473,10 @@ control MCP docs" convention.
 - Approach 1: in-process agent, own adapters, provider registry.
 
 ## Calls made in this design (not yet confirmed by the operator)
+
+- Data exposure defaults: `standard` masking, `withhold` credentials, `allow` plain values;
+  provider locality defaulted per preset. (The operator chose that these are admin/user
+  settings rather than fixed rules; the defaults are my call.)
 
 - Three wire formats; Bedrock/Vertex deferred.
 - Admins own providers and profiles; members use visible profiles.
