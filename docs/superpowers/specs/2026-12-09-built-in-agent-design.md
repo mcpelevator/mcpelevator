@@ -166,10 +166,18 @@ Its **tool policy**:
 - **Host-code calls**: calls that make the host execute something are classified apart from
   their annotation tier, because they are where prompt injection from a catalog entry or a
   README would land: `create_server`, `update_server`, `clone_server`, `import_servers`,
-  `install_from_catalog` and `install_from_repository` when the call sets or changes a
-  local-runner or `docker` launch field (`command`, `args`, `runner`, `repo_url`,
-  `post_clone_script`, `health_check_command`, image). The gate inspects the arguments to
-  decide. (These tools are `_ADD`/`_WRITE`, so a name-only tier would leave them unconfirmed.)
+  `install_from_catalog` and `install_from_repository` when the call creates a local-runner
+  or `docker` server, or changes any field of one that is NOT on a named safe list. The safe
+  list is an allowlist of fields that cannot make the host run anything (name, slug,
+  `disabled_tools`, `tool_overrides`, idle timeout, auth provider, exposure, timeouts,
+  `health_check_tool` and its arguments...); everything else, including `command`, `args`,
+  `runner`, `env` (e.g. `LD_PRELOAD`, `NODE_OPTIONS`), `setup_script`, `repo_url`, `repo_ref`,
+  `post_clone_script`, `health_check_command` and the image, is host-code. An allowlist, not a
+  denylist, so a launch field added later is host-code until someone decides otherwise. A test
+  enumerates every `ServerCreate`/`ServerUpdate` field and fails when one is on neither list
+  (like `test_portable_covers_every_launch_field`), and covers single-field updates such as a
+  `setup_script`-only change. The gate inspects the arguments to decide. (These tools are
+  `_ADD`/`_WRITE`, so a name-only tier would leave them unconfirmed.)
 - **`call_server_tool`** is a gateway to every tool on every hosted server, so its policy is
   keyed on (server, tool), not the name alone: a profile allows it per server (or per server +
   tool), and it is in no tier by default. The built-in `mcpelevator` server is never a valid
@@ -268,6 +276,21 @@ target state (`failed`, `unhealthy`, `stopped`, `idle`, `running`, and the journ
 members, or any server the owner can see (visibility is checked through `policy`, so a member's
 trigger never sees an admin's server). The matched event is given to the run as structured
 context.
+
+**Lossless delivery** needs two changes to the journal:
+
+- *Retention honours the agent cursor.* `_append` today prunes `deliver=False` rows older than
+  `LOCAL_HISTORY_LIMIT` without consulting any subscriber, and config/access events (and every
+  transition when the lifecycle webhook is unconfigured) are `deliver=False`. While the agent
+  is enabled, pruning must not delete rows above the agent cursor. If the agent falls behind
+  far enough that this matters, it is behind on work anyway; the cap on concurrent runs and
+  cooldowns keep that bounded.
+- *Exactly-once firing.* Creating a trigger's runs for an event and advancing the agent cursor
+  past it commit in one transaction, so a crash between the two can neither drop the event nor
+  fire it twice.
+
+When the agent switch is turned on (or first enabled), its cursor starts at the journal's head:
+it does not replay history it was off for.
 
 **Storm control:** per-trigger cooldown (default 10 minutes) per server, at most one active
 run per trigger per server, and the global concurrency cap. Events caused by an agent run's
