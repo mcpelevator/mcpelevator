@@ -121,13 +121,16 @@ header (Azure OpenAI), `none`, plus arbitrary extra headers.
 **Presets** are data: one entry per provider with display name, default base URL, wire
 format, auth style, and how to list models (path + response shape). They live in one module
 (`agent/presets.py`), one entry per provider, like catalog sources are one module + one line.
-v1 ships roughly 25 presets, including vLLM, NanoGPT, OpenCode Zen, OpenRouter, Ollama, LM
+v1 ships roughly 25 presets, including vLLM, NanoGPT, OpenCode Zen, Synthetic, OpenRouter, Ollama, LM
 Studio, llama.cpp, LiteLLM proxy, OpenAI, Anthropic, Gemini (OpenAI-compatible), Groq,
 Together, Fireworks, DeepSeek, Mistral, xAI, Cerebras, DeepInfra and Azure OpenAI, plus
 **Custom (OpenAI-compatible)**, **Custom (Anthropic-compatible)** and **Custom (OpenAI
 Responses)**. Preset base URLs must be checked against the provider's live docs when written
 (sources disagree for NanoGPT's host and for which OpenCode Zen endpoint serves Claude);
-every preset field stays editable on the provider.
+every preset field stays editable on the provider. A preset's model-listing endpoint is
+independent of its wire format: Synthetic, for example, is documented (secondhand) as listing
+models at the OpenAI-style `https://api.synthetic.new/openai/v1/models` while serving inference
+over Anthropic Messages at `https://api.synthetic.new/anthropic`.
 
 **Models are never hardcoded.** The model picker loads the provider's model list live
 (`GET <base>/models` or the preset's listing path), cached for a few minutes with a refresh
