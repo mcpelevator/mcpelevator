@@ -914,7 +914,7 @@ def test_hidden_passthrough_is_untouched():
   - `def masking_processor(snapshot: RunSnapshot, provider_id: str) -> Callable[[RunContext, list[ModelMessage]], list[ModelMessage]]`. Used as `ProcessHistory(...)` on the run's Agent. Before every request it calls `effective(snapshot)`. When the effective locality is `remote` and the effective masking is `"masked"`, it replaces each `ToolReturnPart.content` with `mask_result(part.tool_name, part.content, args_of(part.tool_call_id))`. Already-masked content is idempotent.
   - `def mask_result(tool: str, content: Any, call_args: dict) -> Any`:
     - For `get_server_logs`, `run_server_diagnostics` and `server_health`: each line goes through `sealed.hide_values` with the target server's secret values, then `debug.scrub`. The secret values are read with `runners.build_spec(server).env[k]` for `k in sealed.secret_keys(server.env)`; `build_spec` stays the decrypt site.
-    - For `get_server`, `list_servers` and `export_servers`: every `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept.
+    - For every tool, by shape rather than by name: walk the result, and in every mapping that has both an `id` and an `env` mapping (a server detail, as `get_server`, `wait_for_server`, `list_servers`, `export_servers`, and every server write's response return it), each `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept. A name list would miss `wait_for_server` and every write that echoes the detail. The same walk covers an export document's `servers` entries.
     - Anything else passes through `debug.scrub` only.
   - `def apply_plain_values(tool: str, args: dict, exposure: Exposure) -> dict`. With `plain_values == "secret_only"`, for `create_server`/`update_server`, it sets the container's `secret_env` to every key in its `env`. Scripts and commands are unchanged. With `allow` it returns `args` unchanged.
   - `def plain_values_refusal(tool: str, args: dict, exposure: Exposure) -> str | None`. Under `secret_only`, every other `writes_launch_config` tool that can carry an env value and has no `secret_env` to set gets a refusal when its arguments carry one: `install_from_catalog`/`install_from_repository` with a non-empty `env`, `import_server_definition` with a non-empty definition `env`, and `import_servers` with any server's `env` non-empty. The text is `"this profile stores values only as secrets: use get_catalog_server or get_repository_draft, then create_server"`. Otherwise `None`. `clone_server` copies stored values the agent didn't write, and `commit_blueprint` is already refused (Task 10). `PLAIN_VALUE_RULES: dict[str, Literal["rewrite", "refuse", "none"]]` names the handling of every `writes_launch_config` tool, and a test fails when one is missing.
@@ -928,6 +928,12 @@ def test_masked_remote_masks_log_lines_and_env_values(server_with_secret):
     msgs = [tool_return("get_server_logs", {"lines": ["token=S3CRET-VALUE ok"]}, args={"server_id": server_with_secret})]
     out = exposure.masking_processor(snap, PROVIDER_REMOTE)(ctx(), msgs)
     assert "S3CRET-VALUE" not in json.dumps(dump(out))
+
+@pytest.mark.parametrize("tool", ["wait_for_server", "update_server", "install_from_catalog", "get_server"])
+def test_masked_remote_masks_every_server_detail(tool):
+    msgs = [tool_return(tool, {"id": "s1", "name": "a", "env": {"NOTES": "plainvalue", "K": "<hidden>"}, "timed_out": False})]
+    out = json.dumps(dump(exposure.masking_processor(snapshot(masking="masked", locality="remote"), PROVIDER_REMOTE)(ctx(), msgs)))
+    assert "plainvalue" not in out and '"K": "<hidden>"' in out
 
 def test_masked_local_leaves_results(server_with_secret):
     out = exposure.masking_processor(snapshot(masking="masked", locality="local"), PROVIDER_LOCAL)(ctx(), msgs_with_env())
@@ -1015,7 +1021,7 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
       It creates the row with `status="running"`, `snapshot=from_profile(...)`, and `title=prompt[:80]`. It spawns `self._task(run_id, prompt=prompt)` and returns the row.
     - `async def send(self, run_id, principal, prompt) -> AgentRun`. Continues a finished chat run (status `succeeded`/`failed`/`cancelled`/`stopped_by_limit`/`timed_out`) with the stored history. 409 if it is `running` or `awaiting_approval`; 429 when no execution slot is free.
     - `async def cancel(self, run_id, principal) -> None`. Cancels the task; the status becomes `cancelled`.
-    - `async def resume(self, run_id: str, results: DeferredToolResults) -> None` (used by Task 14).
+    - `async def resume(self, run_id: str) -> None`. The sole owner of a paused run's claim; it builds the deferred results itself after claiming (Task 14).
     - `def recover_on_boot(self) -> None`. `running` → `failed` with `"interrupted by restart"`; `awaiting_approval` is left alone.
     - `async def run_forever(self) -> None`. Every 60 s it expires approvals (Task 14) and deletes finished runs (and their approvals) older than `agent_run_retention_days`.
     - `async def shutdown(self) -> None`. Cancels tasks without changing their status, so the next boot's `recover_on_boot` marks them.
@@ -1167,10 +1173,10 @@ If `debug.scrub` does not recognize the `sk-live-…` shape, the test shows the 
     - Only the run's user or an admin may answer; anyone else gets a 404, like a non-visible resource.
     - The decision is an atomic conditional `UPDATE agentapproval SET status=…, answered_by_…, answered_at WHERE id=:id AND status='pending'`. A rowcount of 0 → 409 `"this approval was already answered"`.
     - The answer's UPDATE is committed in its own transaction first. Only then, in a new transaction, `answer` counts the run's `pending` approvals. So whichever of two concurrent answers commits last sees zero pending; neither can miss the other's committed write and leave the run stranded.
-    - When no approvals of the run remain `pending`, claim the resume with a conditional run transition: `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`. Only the request whose update has rowcount 1 calls `resume(run_id, DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in run's approvals}))`. Two different approvals of one run answered at once, or an answer racing the expiry sweep, then resume the run exactly once. The expiry sweep uses the same claim.
-  - `resume` first waits for an execution slot (Task 13), then makes the claim, then re-reads the stored history and runs `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`, reading the `AgentApproval` rows.
-  - The expiry sweep marks a `pending` row with `expires_at <= now` as `expired` (treated as Deny, reason `"approval expired"`) and resumes the run when none remain pending.
-  - The same 60-second sweep is the at-least-once backstop: it runs the claim-and-resume step for every `awaiting_approval` run that has no `pending` approval left. A run whose answering request died between its commit and its claim therefore gets a waiting resume within one sweep, and runs as soon as a slot frees. A run that already has a waiter is skipped (Task 13's `_resume_waiting`).
+    - When no approvals of the run remain `pending`, `answer` spawns `resume(run_id)` in its own task and returns. It changes no run status: `resume` owns the run's one `awaiting_approval` → `running` transition. Two different approvals of one run answered at once, or an answer racing the expiry sweep, may both spawn `resume`; the waiter dedup and the claim inside it still run the run exactly once.
+  - `resume(run_id)`, in order: return at once if a waiter for the run already exists (`_resume_waiting`, Task 13); wait for an execution slot; claim with the conditional transition `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`, returning (and releasing the slot) unless the rowcount is 1; then read the run's `AgentApproval` rows and build `DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in rows})`; then run `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, the stored history, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`. This is the only place a paused run's status changes to `running`, so no caller can claim it first and strand it.
+  - The expiry sweep marks a `pending` row with `expires_at <= now` as `expired` (treated as Deny, reason `"approval expired"`) and spawns `resume(run_id)` when none remain pending.
+  - The same 60-second sweep is the at-least-once backstop: it spawns `resume(run_id)` for every `awaiting_approval` run that has no `pending` approval left. A run whose answering request died between its commit and its claim therefore gets a waiting resume within one sweep, and runs as soon as a slot frees. A run that already has a waiter is skipped (Task 13's `_resume_waiting`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1213,6 +1219,11 @@ def test_two_approvals_answered_at_once_resume_the_run_once(client, destructive_
     run_concurrently(lambda: answer(a.id, approve=True), lambda: answer(b.id, approve=True))
     wait_status(run.id, "succeeded")
     assert resume_count(run.id) == 1 and not any(server_exists(s) for s in two_servers)
+
+def test_answer_leaves_the_claim_to_resume(client, destructive_profile, server, set_setting(agent_max_concurrent_runs=1), slot_held):
+    run = pause_on_delete_server(client, destructive_profile, server); approve_all(run)
+    assert reload(run.id).status == "awaiting_approval"  # waiting for a slot, not claimed
+    release(slot_held); wait_status(run.id, "succeeded"); assert resume_count(run.id) == 1
 
 def test_sweep_resumes_a_run_whose_answers_are_all_in_but_unclaimed(client, destructive_profile, server):
     ...  # pause; set the approval to 'approved' directly (no claim); client.portal.call(sup._sweep)
