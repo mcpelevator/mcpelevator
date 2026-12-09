@@ -17,7 +17,7 @@
 3. **Triggers and schedules:** the lifecycle-journal cursor, storm control, no self-triggering, cronsim schedules, pre-authorized sets, the agent webhook, and Activity entries.
 4. **Local model:** the registry client, Sigstore verification, the engine download and the `llama-server` unit.
 
-Until Plan 2 lands, this plan fails closed on hosted tools. `call_server_tool` is never offered. Any `create_server`/`update_server` call that sets `health_check_tool` or `health_check_arguments` is refused by the gate with "hosted-tool permissions are not available yet". Until Plan 3 lands, every run is a chat run (`origin="chat"`). The gate already takes the `preauthorized` argument that unattended runs will pass.
+Until Plan 2 lands, this plan fails closed on hosted tools. `call_server_tool` and `invoke_server_dashboard_command` are never offered. Any call that would set or copy `health_check_tool` or `health_check_arguments` is refused by the gate with "hosted-tool permissions are not available yet", before the approval path, so an Approval can't let one through. That covers `create_server`, `update_server`, `import_server_definition`, `import_servers`, `clone_server` of a server that has a health-check tool, and every `commit_blueprint`. Until Plan 3 lands, every run is a chat run (`origin="chat"`). The gate already takes the `preauthorized` argument that unattended runs will pass.
 
 ## Global Constraints
 
@@ -568,7 +568,14 @@ Put the shared fixtures (`admin_client`, `member_client` with enforcement on and
     - `import_servers`: any entry with a `command` key (an `mcpServers` paste), or any `mcpelevator.servers` entry whose `runner` is local.
     - `import_server_definition`, `commit_blueprint`, `install_from_catalog`, `install_from_repository`: always `True`, since the created runner can't be read from the arguments.
     - Every other tool: `False`.
-  - `def touches_hosted_tool_fields(tool: str, args: dict) -> bool`: `create_server`'s `spec`, or `update_server`'s `changes`, has a key in `HOSTED_TOOL_FIELDS`.
+  - `def touches_hosted_tool_fields(tool: str, args: dict, source_health_tool: str | None = None) -> bool`. Returns `True` when the call would set or copy a field in `HOSTED_TOOL_FIELDS`:
+    - `create_server`: a non-null value for one of them in `args["spec"]`.
+    - `update_server`: one of them in `args["changes"]`.
+    - `import_server_definition`: one of them non-null in `args["definition"]["launch"]` (`plugins.detached.Launch` carries both).
+    - `import_servers`: any `mcpelevator.servers` entry with one of them non-null (`registry.portable` exports `health_check_tool`).
+    - `clone_server`: `source_health_tool` is set. `registry.service.clone_server` copies the source's health check; the gate reads the source row.
+    - `commit_blueprint`: always `True`. A blueprint revision carries a whole `detached.Launch` that can't be read from the arguments. Plan 2 replaces this with an inspection of the stored preview.
+    - `install_from_catalog` and `install_from_repository`: `False`. Their arguments have no health-check field, and the catalog and repository drafts never set one.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -737,7 +744,8 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
   - `class CallGate(WrapperToolset)`, `async def call_tool(self, name, tool_args, ctx, tool)`. In order:
     1. `switches.refusal(...)` → raise `AgentStopped(reason)` (a module exception; the supervisor ends the run `cancelled` with the reason).
     2. `not offered(...)` → raise `ModelRetry(f"{name} is not available to this agent profile")`.
-    3. `tools.touches_hosted_tool_fields(name, tool_args)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent")`.
+    3. `tools.touches_hosted_tool_fields(name, tool_args, source_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent")`. `source_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server`, else `None`.
+       The same check also runs in `approval_required_func`: a call that touches these fields is never deferred. It reaches `call_tool` and is refused there, so no Approval row is ever written for it.
     4. `exposure.apply_plain_values(name, tool_args, snapshot.exposure)` (Task 12).
     5. If `ctx.tool_call_approved`: `row_args = hooks.approved(ctx.tool_call_id)`. `None` → raise `ModelRetry("this call was not approved")`. Otherwise `tool_args = sealed.open_for_execution(row_args)` (Task 11).
     6. `result = await super().call_tool(name, tool_args, ctx, tool)`.
@@ -770,9 +778,22 @@ def test_host_code_update_defers_but_safe_update_does_not(client, admin, npx_ser
 def test_confirm_skip_and_add(client, admin):
     ...  # skip delete_server -> runs without deferral; add list_servers -> defers
 
-def test_health_check_tool_edit_is_refused(client, admin, npx_server):
-    out = run_agent(client, policy(tier="write"), script=call("update_server", {"server_id": npx_server, "changes": {"health_check_tool": "x"}}))
+@pytest.mark.parametrize("tool,args", [
+    ("update_server", {"server_id": NPX, "changes": {"health_check_tool": "x"}}),
+    ("create_server", {"spec": {"name": "h", "runner": "remote", "command": "https://u.example/mcp", "health_check_tool": "x"}}),
+    ("import_server_definition", {"definition": {"version": 1, "name": "d", "launch": LAUNCH | {"health_check_tool": "x"}}}),
+    ("import_servers", {"config": {"format": "mcpelevator.servers", "version": 1, "servers": [ENTRY | {"health_check_tool": "x"}]}}),
+    ("clone_server", {"server_id": SERVER_WITH_HEALTH_TOOL}),
+    ("commit_blueprint", {"namespace": "n", "name": "b", "preview_id": "p"}),
+])
+def test_hosted_tool_fields_are_refused_by_every_writer_without_an_approval(client, admin, tool, args):
+    out = run_agent(client, policy(tier="destructive"), script=call(tool, args))
+    assert not deferred(out)
     assert "hosted-tool permissions are not available yet" in last_tool_return(out)
+
+def test_clone_of_a_server_without_a_health_tool_is_not_refused(client, admin, npx_server):
+    out = run_agent(client, policy(tier="write"), script=call("clone_server", {"server_id": npx_server}))
+    assert "hosted-tool permissions" not in json.dumps(dump(out.all_messages()))
 
 def test_switch_off_stops_before_the_call(client, admin):
     set_setting("agent", False)
