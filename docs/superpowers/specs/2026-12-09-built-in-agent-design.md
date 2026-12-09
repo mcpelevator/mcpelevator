@@ -254,8 +254,15 @@ There is no setting that sends a minted credential to the model.
   them to judge them. Approvers then never see an env value the model wrote, at the cost that
   those values can't be read back later in the UI either.
 
-All three are part of the profile snapshot a run takes at start, so changing them never
-changes a run mid-way. Tests cover each mode, including that `withhold` keeps the plaintext
+**Where the values live and when they're read.** The admin's values are on the profile (masking,
+credentials, plain values) and the provider (locality). A trigger or schedule owner's tighter
+values are nullable columns on the trigger row (NULL = use the profile's); a write that would
+loosen one is refused. At run start the *effective* values are resolved once: profile, then
+the trigger's tighter overrides, plus the provider's locality. They go into the run snapshot
+with the rest of the profile. A change made mid-run can only tighten that run, never loosen
+it. Each provider call uses the stricter of the snapshot and the current values, so flipping a
+provider from `local` to `remote` masks the very next request of a run already in progress,
+and flipping it back does not unmask that run. Tests cover each mode, including that `withhold` keeps the plaintext
 out of the provider request and the stored transcript, and that `masked` applies only to
 `remote` providers.
 
