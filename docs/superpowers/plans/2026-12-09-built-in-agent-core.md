@@ -527,8 +527,9 @@ def test_debug_tracing_never_logs_a_provider_secret(debug_admin_client, capfd):
     p = debug_admin_client.post("/api/agent/providers", json=body).json()
     debug_admin_client.patch(f"/api/agent/providers/{p['id']}", json={"headers": {"X-Client": "opaque-provider-678901"}, "secret_headers": ["X-Client"]})
     trace = debug_admin_client.get("/api/debug").text
+    err = capfd.readouterr().err  # read once: readouterr() drains the buffer
     for v in ("sk-opaque-0123", "opaque-provider-012345", "opaque-provider-678901"):
-        assert v not in capfd.readouterr().err and v not in trace
+        assert v not in err and v not in trace
 
 def test_provider_key_is_sealed_masked_and_kept(admin_client):
     p = admin_client.post("/api/agent/providers", json=CUSTOM | {"api_key": "sk-secret"}).json()
