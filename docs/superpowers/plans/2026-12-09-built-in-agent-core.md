@@ -595,6 +595,7 @@ Put the shared fixtures (`admin_client`, `member_client` with enforcement on and
   - `SAFE_SERVER_FIELDS = frozenset({"name", "slug", "disabled_tools", "tool_overrides", "idle_timeout_s", "auth_provider", "rest_openapi", "mcp_http", "start_timeout_s", "repo_build_timeout_s", "health_check_interval_s", "enabled", "owner_id", "source", "secret_env"})`
   - `HOST_CODE_FIELDS = frozenset({"runner", "command", "args", "run_args", "env", "cwd", "setup_script", "repo_url", "repo_ref", "post_clone_script", "health_check_command", "openapi_document", "graphql_schema", "pin_mcp1", "serialize_client_requests", "attach_stderr_on_error", "normalize_schema_dialect", "oauth", "oauth_client_id", "oauth_client_mode", "oauth_client_secret", "oauth_scopes"})`
   - `HOSTED_TOOL_FIELDS = frozenset({"health_check_tool", "health_check_arguments"})`. Plan 1 refuses these; Plan 2 gates them as invocations.
+  - `HEALTH_STABLE_FIELDS = SAFE_SERVER_FIELDS - {"disabled_tools", "tool_overrides"}`: the fields an update may change on a server with a tool health check without redirecting it (below).
   - `def is_host_code(tool: str, args: dict, stored_runner: str | None) -> bool`:
     - `create_server`: `args["spec"].get("runner", "npx") in policy.LOCAL_RUNNERS`.
     - `update_server`: any field in `args["changes"]` outside `SAFE_SERVER_FIELDS`, when EITHER runner is local: `stored_runner in policy.LOCAL_RUNNERS or changes.get("runner") in policy.LOCAL_RUNNERS`, or when `stored_runner is None` (unknown server: fail closed). Both are checked, never `stored_runner or changes["runner"]`: `service.update_server` accepts a runner change, so a remote server moved to `command` with a host command is host code even though its stored runner is remote, and a local server moved to `remote` still had its old launch config in reach of the same write.
@@ -606,7 +607,7 @@ Put the shared fixtures (`admin_client`, `member_client` with enforcement on and
   - `def touches_agent_config(tool: str, args: dict) -> bool`. The spec's "the agent's own configuration is never editable by its runs". Returns `True` for `update_settings` whose `changes` name any key in `AGENT_SETTINGS`, and for `create_user`/`update_user` whose arguments name a key in `AGENT_USER_FIELDS` (if the control MCP ever exposes it). The browser's `PATCH /api/settings` and `/api/users` keep every field; only an agent run's tool call is refused.
   - `def touches_hosted_tool_fields(tool: str, args: dict, stored_health_tool: str | None = None) -> bool`. Returns `True` when the call would set, copy or redirect a field in `HOSTED_TOOL_FIELDS`. `stored_health_tool` is the `health_check_tool` of the row named by `args["server_id"]`:
     - `create_server`: a non-null value for one of them in `args["spec"]`.
-    - `update_server`: one of them in `args["changes"]`, or `stored_health_tool` is set and `args["changes"]` names `disabled_tools` or `tool_overrides`. The check calls its tool by the exposed name through the bridge (`supervisor.unit._health_tool_call`), and `bridge.host._ToolTransform` resolves that name after the policy is applied: hiding the checked tool and renaming another onto its name (`test_hiding_a_tool_frees_its_name_for_a_rename`), or adding that name as an alias, makes every later check call a different tool with the stored arguments. Plan 1 refuses any tool-policy edit on a server with a tool health check rather than computing which edits redirect it; Plan 2 binds the check to an upstream identity and lifts this. Tool policy on every other server stays a safe field.
+    - `update_server`: one of them in `args["changes"]`, or `stored_health_tool` is set and `args["changes"]` names any field outside `HEALTH_STABLE_FIELDS = SAFE_SERVER_FIELDS - {"disabled_tools", "tool_overrides"}`. A stored check calls a tool by name with stored arguments (`supervisor.unit._health_tool_call`), so anything that changes which tool answers that name redirects it. That covers the tool policy (`bridge.host._ToolTransform` resolves the name after it: hide the checked tool and rename another onto it, `test_hiding_a_tool_frees_its_name_for_a_rename`, or alias onto it). It also covers every launch field, since `registry.service.update_server` keeps the check across a URL, command or runner change and the replacement bridge serves a different upstream: a remote server moved to another MCP URL needs no Approval (both runners remote) yet its check would call the new upstream's tool. Plan 1 refuses all of these on a server with a tool health check rather than computing which edits redirect it; Plan 2 binds the check to an upstream identity and lifts this. Names, slug, idle, auth, enabled and the other `HEALTH_STABLE_FIELDS` stay editable, and every server without a tool health check keeps the ordinary rules.
     - `import_server_definition`: one of them non-null in `args["definition"]["launch"]` (`plugins.detached.Launch` carries both).
     - `import_servers`: any `mcpelevator.servers` entry with one of them non-null (`registry.portable` exports `health_check_tool`).
     - `clone_server`: `stored_health_tool` is set. `registry.service.clone_server` copies the source's health check; the gate reads the source row.
@@ -827,7 +828,7 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
   - `class CallGate(WrapperToolset)`, `async def call_tool(self, name, tool_args, ctx, tool)`. In order:
     1. `switches.refusal(...)` → raise `AgentStopped(reason)` (a module exception; the supervisor ends the run `cancelled` with the reason).
     2. `not offered(...)` → raise `ModelRetry(f"{name} is not available to this agent profile")`.
-    3. `tools.touches_hosted_tool_fields(name, tool_args, stored_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent, and a server with a tool health check keeps its tool policy")`. `stored_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server` and `update_server`, else `None`.
+    3. `tools.touches_hosted_tool_fields(name, tool_args, stored_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent, and a server with a tool health check keeps its upstream and tool policy")`. `stored_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server` and `update_server`, else `None`.
        Then `tools.touches_agent_config(name, tool_args)` → raise `ModelRetry("an agent run can't change the agent's own settings")`. This runs for approved calls too: no Approval can grant it.
        The same checks also run in `approval_required_func`: a call that touches these fields is never deferred. It reaches `call_tool` and is refused there, so no Approval row is ever written for it.
     4. `exposure.plain_values_refusal(name, tool_args, exposure.effective(snapshot))` → raise `ModelRetry(reason)`. Then `exposure.apply_plain_values(name, tool_args, exposure.effective(snapshot))` (Task 12). The refusal also runs in `approval_required_func`, like step 3, so a refused call is never deferred.
@@ -879,12 +880,18 @@ def test_confirm_skip_and_add(client, admin):
     ("clone_server", {"server_id": SERVER_WITH_HEALTH_TOOL}),
     ("update_server", {"server_id": SERVER_WITH_HEALTH_TOOL, "changes": {"disabled_tools": ["ping"], "tool_overrides": {"wipe": {"name": "ping"}}}}),  # redirects the check
     ("update_server", {"server_id": SERVER_WITH_HEALTH_TOOL, "changes": {"tool_overrides": {"wipe": {"aliases": ["ping"]}}}}),
+    ("update_server", {"server_id": REMOTE_WITH_HEALTH_TOOL, "changes": {"command": "https://other.example/mcp"}}),  # same runner, new upstream
+    ("update_server", {"server_id": SERVER_WITH_HEALTH_TOOL, "changes": {"args": ["other-package"]}}),
     ("commit_blueprint", {"namespace": "n", "name": "b", "preview_id": "p"}),
 ])
 def test_hosted_tool_fields_are_refused_by_every_writer_without_an_approval(client, admin, tool, args):
     out = run_agent(client, policy(tier="destructive"), script=call(tool, args))
     assert not deferred(out)
     assert "hosted-tool permissions are not available yet" in last_tool_return(out)
+
+def test_safe_edits_on_a_server_with_a_health_tool_are_not_refused(client, admin, remote_with_health_tool):
+    out = run_agent(client, policy(tier="write"), script=call("update_server", {"server_id": remote_with_health_tool, "changes": {"name": "renamed", "idle_timeout_s": 60}}))
+    assert "hosted-tool permissions" not in json.dumps(dump(out.all_messages()))
 
 def test_tool_policy_edit_on_a_server_without_a_health_tool_is_not_refused(client, admin, npx_server):
     out = run_agent(client, policy(tier="write"), script=call("update_server", {"server_id": npx_server, "changes": {"disabled_tools": ["a"]}}))
