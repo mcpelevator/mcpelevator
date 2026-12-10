@@ -421,7 +421,8 @@ def test_placeholders_and_fill():
     - A provider that can't list returns `[]` and records the reason in `last_listing_error(provider_id) -> str | None`.
   - `def redact(provider: AgentProvider, text: str) -> str`. Replaces, by value, the provider's unsealed key and every unsealed header value (each at least 4 characters) with `<hidden>`, then applies `debug.scrub`. Unconditional: it never depends on `debug.scrub` recognizing a key's shape or field name. Every provider-facing error path uses it, never `debug.scrub` alone: `TestReport.error`, `last_listing_error`, and `_execute`'s failure path (the run's `error` and the streamed status event, Task 13).
   - `@dataclass class TestReport`: `reachable: bool`, `authenticated: bool | None`, `model_exists: bool | None`, `tool_calls: bool | None`, `error: str | None`, `hint: str | None`.
-  - `async def test(provider: AgentProvider, model: str, *, wire=None, base_url=None) -> TestReport`:
+  - `async def test(provider: AgentProvider, model: str, *, wire=None, base_url=None, auth_style=None) -> TestReport`:
+    - Builds its model with `build_model(provider, model, wire=wire, base_url=base_url, auth_style=auth_style)`, so Test sends the same credential header as an ordinary run on that override.
     - Runs a pydantic-ai `Agent` with one tool, `ping() -> "pong"`, instructions "Call the ping tool once, then reply with the word done.", and `UsageLimits(request_limit=3)`.
     - Maps exceptions:
       - A connection error or timeout → `reachable=False`.
@@ -474,6 +475,13 @@ async def test_test_reports_vllm_tool_parser_hint(provider_400_tool_choice):
 async def test_test_happy_path_calls_ping(provider_scripted_ping):
     r = await providers.test(provider_scripted_ping, "m1")
     assert (r.reachable, r.authenticated, r.model_exists, r.tool_calls) == (True, True, True, True)
+
+async def test_test_uses_the_overrides_auth_style(capture):
+    prov = provider(wire="openai_chat", auth_style="bearer", base_url="https://zen.example/v1", api_key=seal("k-123"))
+    await providers.test(prov, "m1", wire="anthropic_messages", base_url="https://zen.example/anthropic/v1", auth_style="x-api-key")
+    req = capture.last
+    assert req.url.path.startswith("/anthropic/v1") and req.headers["x-api-key"] == "k-123"
+    assert "authorization" not in {k.lower() for k in req.headers}
 ```
 
 The scripted-ping provider fixture serves an OpenAI Chat Completions response containing a `ping` tool call first, then `"done"`.
@@ -507,7 +515,7 @@ The scripted-ping provider fixture serves an OpenAI Chat Completions response co
   | `GET /api/agent/providers/{id}/catalog-changes` | `[{"field": "base_url" \| "wire", "ours", "catalog", "would_default_local": bool}]` |
   | `POST /api/agent/providers/{id}/catalog-changes/accept` | Body `{"field"}`. Returns the `ProviderOut`. |
   | `GET /api/agent/providers/{id}/models?refresh=` | The union of catalog models and the live listing, as the catalog models shape plus `"listed": bool`, `"in_catalog": bool`. Listed but not in the catalog → unknown capabilities (`null`s). |
-  | `POST /api/agent/test` | Body `{provider_id, model, wire?, base_url?}`. Returns a `TestReport`. |
+  | `POST /api/agent/test` | Body `{provider_id, model, wire?, base_url?, auth_style?}` (`auth_style` one of the four styles, else 422), passed to `providers.test`. Returns a `TestReport`. |
 
 - Rules:
   - On POST, `base_url` is filled from `base_url_values` (`wire.fill`). `catalog_base_url`/`catalog_wire` store the catalog's resolution at that moment, when `catalog_id` is given.
@@ -556,6 +564,16 @@ def test_catalog_change_needs_accept_and_keeps_locality(admin_client, catalog_wi
     assert (p["base_url"], p["locality"]) == ("http://10.0.0.9/v1", "remote")
     assert admin_client.get(f"/api/agent/providers/{p['id']}/catalog-changes").json() == []
 
+def test_test_route_passes_the_override_auth_style(admin_client, monkeypatch):
+    seen = {}
+    async def fake_test(provider, model, **kw):
+        seen.update(kw); return providers.TestReport(True, True, True, True, None, None)
+    monkeypatch.setattr(providers, "test", fake_test)
+    pid = admin_client.post("/api/agent/providers", json=bearer_provider_in()).json()["id"]
+    r = admin_client.post("/api/agent/test", json={"provider_id": pid, "model": "m1", "wire": "anthropic_messages",
+        "base_url": "https://zen.example/anthropic/v1", "auth_style": "x-api-key"})
+    assert r.status_code == 200 and seen == {"wire": "anthropic_messages", "base_url": "https://zen.example/anthropic/v1", "auth_style": "x-api-key"}
+
 def test_member_cannot_read_providers(member_client):
     assert member_client.get("/api/agent/providers").status_code == 403
 
@@ -567,7 +585,7 @@ def test_placeholder_base_url_needs_values(admin_client, catalog_with_placeholde
     assert r.status_code == 422 and "CLOUDFLARE_ACCOUNT_ID" in r.text
 ```
 
-Put the shared fixtures (`admin_client`, `member_client` with enforcement on and minted control tokens, `catalog_with`) in `tests/agent_fixtures.py` and import them from each agent test file.
+Put the shared fixtures (`admin_client`, `member_client` with enforcement on and minted control tokens, `catalog_with`, and `bearer_provider_in()`, a minimal `openai_chat` + `bearer` `ProviderIn` body) in `tests/agent_fixtures.py` and import them from each agent test file.
 
 - [ ] **Step 2: Run them.** Expected: FAIL.
 - [ ] **Step 3:** Implement the router and mount it in `main.py`.
@@ -1637,11 +1655,11 @@ The `page_context` model rejects unknown keys (`extra="forbid"` → 422); assert
   - **Switches:** the global switch; the catalog URL with its last sync time and error; concurrency, retention and approval timeout (hours in the UI, seconds in the API).
   - **Providers table:** name, locality badge (`local`/`remote`), wire, and catalog-change badges.
   - **Add provider:** either from a searchable catalog list (unsupported entries disabled with their reason) or one of the three Customs. The form is pre-filled and editable before save. It has one field per `${VAR}` placeholder, labels the API-key field with `key_env`, and edits headers with a per-key secret toggle (reusing the server editor's env-row component if one exists; otherwise a local row component).
-  - **Test** shows the four checks and the hint.
+  - **Test** shows the four checks and the hint. Testing a model whose catalog `Resolution` overrides the provider's wire or base URL sends that resolution's `wire`, `base_url` and `auth_style` together, so Test checks the endpoint and credential header an ordinary run will use.
   - **`CatalogChangeDialog`** shows ours → catalog, the Accept button, and, when `would_default_local`, the note "This host would have defaulted to local, which turns result masking off. Locality stays remote unless you change it."
   - Catalog text renders as text, never `{@html}`.
 
-- [ ] **Step 1: Write the failing tests.** `api.test.ts`: `createProvider` POSTs to `/api/agent/providers` with the body unchanged, and `api_key: '<hidden>'` round-trips. `page.test.ts`, following `routes/instance/pages.test.ts`:
+- [ ] **Step 1: Write the failing tests.** `api.test.ts`: `createProvider` POSTs to `/api/agent/providers` with the body unchanged, and `api_key: '<hidden>'` round-trips. `page.test.ts`: Test on a catalog model whose resolution overrides the wire POSTs `/api/agent/test` with that `wire`, `base_url` and `auth_style`. `page.test.ts`, following `routes/instance/pages.test.ts`:
   - The page renders the switch and the provider list from mocked fetches.
   - A catalog entry with `unsupported` renders disabled with its reason.
   - A catalog name containing `<img src=x onerror=alert(1)>` renders as text: `container.querySelector('img') === null`.
