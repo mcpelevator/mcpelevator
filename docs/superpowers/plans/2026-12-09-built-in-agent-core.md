@@ -1811,7 +1811,7 @@ test('a revealed credential leaves client state at its expiry while the drawer s
   vi.useRealTimers();
 });
 
-test('closing the drawer drops cached credentials, and reopening before expiry brings them back', () => {
+test('closing the drawer drops cached credentials; reconnecting restores only what the backend still holds', () => {
   vi.useFakeTimers();
   const s = new RunStream();
   s.apply({ type: 'snapshot', epoch: 'a', seq: 1, run: PAUSED_RUN, reveals: [] });
@@ -1825,6 +1825,21 @@ test('closing the drawer drops cached credentials, and reopening before expiry b
   expect(s.credentials).toHaveLength(0);
   s.apply({ type: 'snapshot', epoch: 'a', seq: 3, run: PAUSED_RUN, reveals: [{ id: 't2', name: 'create_token', value: 'tok2', expires_at: inMinutes(15) }] });
   expect(s.credentials.map((c) => c.id)).toEqual(['t2']); // a reconnect restores what the backend still holds
+  vi.useRealTimers();
+});
+
+test('reopening the drawer before expiry restores an unacknowledged credential', () => {
+  vi.useFakeTimers();
+  const s = new RunStream();
+  const reveal = { id: 't1', name: 'create_token', value: 'tok', expires_at: inMinutes(15) };
+  s.apply({ type: 'snapshot', epoch: 'a', seq: 1, run: PAUSED_RUN, reveals: [] });
+  s.apply({ type: 'credential', epoch: 'a', seq: 2, ...reveal });
+  s.close();
+  vi.advanceTimersByTime(5 * 60_000);
+  s.apply({ type: 'snapshot', epoch: 'a', seq: 2, run: PAUSED_RUN, reveals: [reveal] }); // the backend still holds it
+  expect(s.credentials.map((c) => c.value)).toEqual(['tok']);
+  vi.advanceTimersByTime(10 * 60_000 + 1); // the restored entry keeps its original expiry
+  expect(s.credentials).toHaveLength(0);
   vi.useRealTimers();
 });
 
