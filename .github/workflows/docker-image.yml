@@ -204,6 +204,35 @@ jobs:
             echo "generate=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Reject older stable versions on the current release line
+        if: needs.version.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Check before the notes action can create the release. The later
+          # floating-tag check protects Docker tags, not GitHub releases.
+          published=$(gh api --paginate --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            "repos/${GITHUB_REPOSITORY}/releases?per_page=100")
+          if grep -Fxq -- "$TAG" <<< "$published"; then
+            exit 0 # Existing stable releases can still be rebuilt.
+          fi
+          highest=$(printf '%s\n' "$published" | awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' | sort -V | tail -n 1)
+          if [ -n "$highest" ] && [ "$(printf '%s\n' "$TAG" "$highest" | sort -V | tail -n 1)" != "$TAG" ]; then
+            highest_sha=$(git rev-parse --verify "refs/tags/${highest}^{commit}")
+            if git merge-base --is-ancestor "$highest_sha" "$GITHUB_SHA"; then
+              echo "::error::Refusing to publish ${TAG} from the ${highest} release line. Use a higher version."
+              exit 1
+            else
+              ancestry_status=$?
+              if [ "$ancestry_status" -ne 1 ]; then
+                exit "$ancestry_status"
+              fi
+              echo "Allowing ${TAG} on a separate maintenance line."
+            fi
+          fi
+
       - name: Write release notes and publish the release
         if: steps.existing.outputs.generate == 'true'
         uses: pacnpal/free-ai-release-notes@76e53c73233b9dfc37cb0aff5ed6359d139b4c7c # v1.0.0
