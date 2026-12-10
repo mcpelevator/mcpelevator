@@ -1768,7 +1768,7 @@ The `page_context` model rejects unknown keys (`extra="forbid"` → 422); assert
 **Interfaces:**
 - Produces, in `context.ts`: `function pageContext(pathname: string): { server_id?: string; group?: string } | null`. `/server/<id>[/…]` → `{server_id}`, `/groups/<name>[/…]` → `{group}`, otherwise `null`.
 - Produces, in `stream.svelte.ts`: `class RunStream`. It has `$state` fields `run: RunOut | null`, `messages: RunMessage[]`, `status`, `pendingApprovals: ApprovalOut[]`, `credentials: {id, name, value, expires_at}[]`, plus `connect(runId)` and `close()`.
-  - Credentials expire in the browser too: `RunStream` drops every entry whose `expires_at` has passed, on a timer set for the earliest one (re-armed on each change, cleared by `close()`) and on every event it applies. The drawer staying open, a reconnect, and a backend restart (whose snapshot no longer lists the reveal) all end in the value leaving client state by its expiry, never later. Dismissing or copying still acks and removes it at once.
+  - Credentials expire in the browser too: `RunStream` drops every entry whose `expires_at` has passed, on a timer set for the earliest one (re-armed on each change) and on every event it applies. `close()` stops the stream, clears the timer and empties `credentials` without acknowledging them, so no plaintext outlives the connection that delivered it; an unacknowledged, unexpired reveal is still held by the backend and returns in the next `connect()` snapshot's `reveals`. The drawer staying open, a reconnect, and a backend restart (whose snapshot no longer lists the reveal) all end in the value leaving client state by its expiry, never later. Dismissing or copying still acks and removes it at once.
   - Every `snapshot` is a new baseline: it replaces the state (except `credentials`, which it merges with its `reveals` by id, unexpired entries only) and sets `epoch` and `lastSeq` from the snapshot. Other events apply only when their `epoch` matches and `seq > lastSeq`. After a backend restart, seq starts again at 1 under a new epoch, and the reconnect snapshot resets the baseline instead of being discarded.
   - `snapshot` replaces everything except `credentials`.
   - On error it reconnects with backoff (1 s, 2 s, 5 s, capped at 10 s); a reconnect starts again from a new snapshot.
@@ -1808,6 +1808,23 @@ test('a revealed credential leaves client state at its expiry while the drawer s
   s.apply({ type: 'credential', epoch: 'a', seq: 2, id: 't1', name: 'create_token', value: 'tok', expires_at: inMinutes(15) });
   vi.advanceTimersByTime(15 * 60_000 + 1);
   expect(s.credentials).toHaveLength(0);
+  vi.useRealTimers();
+});
+
+test('closing the drawer drops cached credentials, and reopening before expiry brings them back', () => {
+  vi.useFakeTimers();
+  const s = new RunStream();
+  s.apply({ type: 'snapshot', epoch: 'a', seq: 1, run: PAUSED_RUN, reveals: [] });
+  s.apply({ type: 'credential', epoch: 'a', seq: 2, id: 't1', name: 'create_token', value: 'tok', expires_at: inMinutes(15) });
+  const fetchSpy = vi.spyOn(globalThis, 'fetch');
+  s.close();
+  expect(s.credentials).toHaveLength(0);
+  expect(fetchSpy).not.toHaveBeenCalled(); // closing is not an acknowledgement
+  fetchSpy.mockRestore();
+  vi.advanceTimersByTime(16 * 60_000);
+  expect(s.credentials).toHaveLength(0);
+  s.apply({ type: 'snapshot', epoch: 'a', seq: 3, run: PAUSED_RUN, reveals: [{ id: 't2', name: 'create_token', value: 'tok2', expires_at: inMinutes(15) }] });
+  expect(s.credentials.map((c) => c.id)).toEqual(['t2']); // a reconnect restores what the backend still holds
   vi.useRealTimers();
 });
 
