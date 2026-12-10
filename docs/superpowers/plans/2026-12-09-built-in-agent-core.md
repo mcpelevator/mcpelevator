@@ -1400,7 +1400,7 @@ def test_retention_sweep_deletes_old_finished_runs(client):
     Then store `deferred = TypeAdapter(DeferredToolRequests).dump_json(...)` with the same sealing, set `status="awaiting_approval"`, and publish one `approval` event per row (args via `display_args`).
   - `async def answer(self, approval_id: str, principal: Principal, approve: bool, reason: str | None) -> AgentApproval`:
     - Only the run's user or an admin may answer; anyone else gets a 404, like a non-visible resource.
-    - The decision is an atomic conditional `UPDATE agentapproval SET status=…, answered_by_…, answered_at WHERE id=:id AND status='pending'`. A rowcount of 0 → 409 `"this approval was already answered"`.
+    - The decision is an atomic conditional `UPDATE agentapproval SET status=…, answered_by_…, answered_at WHERE id=:id AND status='pending' AND expires_at > :now`. The deadline is part of the predicate, not left to the sweep: between `expires_at` and the next 60-second sweep, and right after a restart (recovery leaves paused runs alone), a late Approve would otherwise run the call. A rowcount of 0 re-reads the row. If it is still `pending` (so overdue), `answer` marks it `expired` itself with `UPDATE … SET status='expired', reason='approval expired' WHERE id=:id AND status='pending'` (the sweep's transition, so the two can race harmlessly), runs the same "none pending → spawn `resume`" step below, and returns 409 `"this approval expired"`. Otherwise 409 `"this approval was already answered"`. An expired row is a Deny whoever writes it.
     - The answer's UPDATE is committed in its own transaction first. Only then, in a new transaction, `answer` counts the run's `pending` approvals. So whichever of two concurrent answers commits last sees zero pending; neither can miss the other's committed write and leave the run stranded.
     - When no approvals of the run remain `pending`, `answer` spawns `resume(run_id)` in its own task and returns. It changes no run status: `resume` owns the run's one `awaiting_approval` → `running` transition. Two different approvals of one run answered at once, or an answer racing the expiry sweep, may both spawn `resume`; the waiter dedup and the claim inside it still run the run exactly once.
   - `resume(run_id)`, in order: return at once if a waiter for the run already exists (`_resume_waiting`, Task 13); wait for an execution slot; claim with the conditional transition `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`, returning (and releasing the slot) unless the rowcount is 1; then read the run's `AgentApproval` rows whose `tool_call_id` is among the current batch's (`{c.tool_call_id for c in TypeAdapter(DeferredToolRequests).validate_json(run.deferred).approvals}`; rows from an earlier pause stay for the audit trail but are never resent, since pydantic-ai rejects result ids outside the latest response) and build `DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in rows})`; then run `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, the stored history, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`. This is the only place a paused run's status changes to `running`, so no caller can claim it first and strand it.
@@ -1486,6 +1486,14 @@ def test_approved_create_server_under_secret_only_stores_values_sealed(client, p
 def test_import_then_enable_pauses_at_the_import(client, write_profile):
     scripted(call("import_server_definition", {"definition": DEF}), text("x"))
     assert approvals(start(...).id)[0].tool_name == "import_server_definition"
+
+def test_an_approve_after_the_deadline_is_refused_without_the_sweep(client, paused_destructive_run, frozen_clock, no_sweep):
+    frozen_clock.advance(seconds=APPROVAL_TIMEOUT + 1)  # past expires_at; the sweep has not run
+    r = client.post(f"/api/agent/approvals/{paused_destructive_run.approval_id}", json={"approve": True}, headers=ADMIN)
+    assert r.status_code == 409 and r.json()["detail"] == "this approval expired"
+    assert approval_row(paused_destructive_run.approval_id).status == "expired"
+    wait_status(paused_destructive_run.id, "succeeded")  # resumed with a Deny
+    assert server_exists(paused_destructive_run.target)  # the destructive call never ran
 
 def test_expired_approval_is_treated_as_deny(client, ...):
     ...; set expires_at to the past; client.portal.call(sup._sweep); wait_status(run.id, "succeeded")
