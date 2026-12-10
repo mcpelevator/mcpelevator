@@ -226,7 +226,22 @@ environment, so that value stays in the process's own `/proc/<pid>/environ` (del
 `os.environ` does not clear the kernel's exec-time region), which a same-UID child can read by
 walking `PPid`. A hard guarantee requires OS-level isolation — the **docker runner**, running
 children under a **separate UID / PID namespace**, or mounting `/proc` with **`hidepid=2`** — or
-supplying the admin token through a non-environment channel. Secrets a server legitimately needs
+supplying the admin token through a non-environment channel.
+
+**Separate UID (`MCPE_CHILD_UID`, opt-in).** Set `MCPE_CHILD_UID` (and optionally
+`MCPE_CHILD_GID`, which defaults to the UID) and every npx/uvx/command child (the setup,
+checkout and health shells and the stdio server) starts through `setpriv` as that user, with no
+supplementary groups, no inheritable capabilities and `no_new_privs` (`app.runners.child_user`).
+A different UID can't read the control plane's or the bridge's `/proc/<pid>/environ`, and
+without the socket's group it can't use a mounted `/var/run/docker.sock`. At boot the data
+directory is set to `0711` and every entry in it except the child roots (`cache/`, `repos/`, the
+npm and uv caches) to root-only, and the control plane's umask becomes `077`, so the database,
+`env.key` and OAuth tokens stay out of reach. The bridge itself stays root: it reads the
+registry. Docker-runner containers are unaffected. Limits: all local servers share the one UID,
+so they are isolated from the control plane, not from each other; a setup script can't install
+system packages (use `MCPE_APT_PACKAGES`); git over SSH can't use root's keys; and a socket that
+is world-writable, or owned by the chosen GID, is still reachable. Pair the docker runner with
+the dind sidecar rather than the host socket where you can. Secrets a server legitimately needs
 go in its own `env`; ambient non-`MCPE_` deployment vars are still inherited, so avoid placing
 unrelated credentials in the control plane's environment when untrusted local-exec servers are
 enabled.

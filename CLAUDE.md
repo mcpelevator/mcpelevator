@@ -243,7 +243,9 @@ One FastAPI process serves three surfaces in a single port (`backend/app/main.py
   and for the `oauth` provider's owner/admin pass-through, never on the rest of `/api`. Ownership is identity, not
   launch config — it stays out of `config_hash`, so reassigning never bounces a bridge. This is
   authorization, not isolation: local runners execute as the process user (README "Security",
-  trust caveat).
+  trust caveat), unless `MCPE_CHILD_UID` is set: then `runners/child_user.py` wraps every
+  npx/uvx/command shell and stdio child in `setpriv` (unit and bridge alike; the bridge stays
+  root) and `prepare()` makes the data dir private to root at boot.
 - **SSO and Sign-in sessions** (`auth/oidc.py`, `auth/sign_in.py`, ADR-0004): `/api/auth/oidc/login`
   and `/callback` (public `api/auth` router) run code + PKCE against the one configured provider,
   with state/nonce/verifier/next in a sealed per-state cookie, and match the person to exactly one

@@ -179,6 +179,19 @@ port-forward it**. For anything less contained, front dind with **TLS on `2376`*
 `docker-compose.yml` and [docs/security.md](security.md) for the full model and both isolation
 options.
 
+## Running servers as an unprivileged user (opt-in)
+
+By default every npx/uvx/command server runs as root inside the container. To run them as
+Unraid's `nobody:users` instead, add two **Variables**: `MCPE_CHILD_UID` = `99` and
+`MCPE_CHILD_GID` = `100`. Each server's setup, checkout and health shells and the server itself
+then start as that user, so a compromised package can't read mcpelevator's keys, database or
+process environment, and can't use a mounted Docker socket. That matters most if you enabled the
+Docker runner with the host socket.
+
+On the next start mcpelevator makes `/data` private to root and hands the server caches and
+checkouts to that user. Setup scripts can no longer `apt-get install`; put those packages in
+`MCPE_APT_PACKAGES`. Remove the two variables to go back to root.
+
 ## Updating
 
 The template tracks `ghcr.io/pacnpal/mcpelevator:latest`. Unraid's built-in update check
@@ -227,6 +240,7 @@ the tunnel URL in **Instance → Network → Public base URL** to update copied 
 | `MCPE_PUBLIC_BASE_URL` | _(unset)_ | First-boot seed for **Instance → Network → Public base URL**. Save or clear the URL there on an existing installation. |
 | `MCPE_ALLOWED_HOSTS` | _(unset)_ | Extra hostnames the Host/Origin guard trusts (e.g. a reverse-proxy hostname) |
 | `MCPE_DOCKER_RUNNER` | `false` | **Root-equivalent, opt-in.** First-boot seed for the docker runner (launch image-packaged MCP servers). Needs a Docker endpoint — either the host socket mounted (sibling model) or a `DOCKER_HOST` pointing at a separate dind daemon — see [Docker runner](#docker-runner-opt-in-root-equivalent) |
+| `MCPE_CHILD_UID` / `MCPE_CHILD_GID` | _(unset)_ | Run local servers as this unprivileged user (`99`/`100` is `nobody:users`); see [Running servers as an unprivileged user](#running-servers-as-an-unprivileged-user-opt-in) |
 | `MCPE_APT_PACKAGES` | _(unset)_ | Global, space-separated extra Debian packages installed before mcpelevator starts, not per-server setup. A failed install warns and boot continues; packages are reinstalled after container replacement |
 | `MCPE_MAX_RUNNING` | `50` | Cap on concurrently running MCP servers |
 | `MCPE_START_TIMEOUT_S` | `120` | Separate timeout for setup and readiness on each startup attempt |

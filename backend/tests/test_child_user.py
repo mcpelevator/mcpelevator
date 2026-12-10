@@ -1,0 +1,112 @@
+"""MCPE_CHILD_UID: local children drop to an unprivileged user (app.runners.child_user)."""
+
+from __future__ import annotations
+
+import os
+import stat
+from unittest.mock import patch
+
+import pytest
+
+from app.bridge import host
+from app.config import get_settings
+from app.runners import cache as server_cache
+from app.runners import child_user
+
+
+@pytest.fixture
+def child_uid(monkeypatch):
+    monkeypatch.setenv("MCPE_CHILD_UID", "99")
+    monkeypatch.setenv("MCPE_CHILD_GID", "100")
+    get_settings.cache_clear()
+    assert child_user.ids() == (99, 100)  # cached before a test clears os.environ
+    yield
+    monkeypatch.delenv("MCPE_CHILD_UID")
+    monkeypatch.delenv("MCPE_CHILD_GID")
+    get_settings.cache_clear()
+
+
+def test_off_by_default_changes_nothing():
+    assert child_user.ids() is None
+    assert child_user.wrap(["npx", "-y", "pkg"]) == ["npx", "-y", "pkg"]
+    assert child_user.env("/data/cache/x") == {}
+    child_user.prepare()  # no-op, even when not root
+
+
+def test_rejects_root_ids(monkeypatch):
+    monkeypatch.setenv("MCPE_CHILD_UID", "0")
+    with pytest.raises(ValueError):
+        get_settings.__wrapped__()
+
+
+def test_wrap_drops_to_the_child_user(child_uid):
+    assert child_user.wrap(["npx", "-y", "pkg"]) == [
+        child_user.SETPRIV, "--reuid=99", "--regid=100", "--clear-groups",
+        "--inh-caps=-all", "--no-new-privs", "--", "npx", "-y", "pkg",
+    ]
+    assert child_user.env("/data/cache/x") == {"HOME": "/data/cache/x"}
+
+
+def test_bridge_drops_local_children_but_never_the_docker_cli(child_uid):
+    local = {"PATH": "/bin", "HOME": "/root", server_cache.BRIDGE_ENV_KEY: "/data/cache/s1"}
+    with (
+        patch.dict(host.os.environ, local, clear=True),
+        patch.object(host, "_SharedStdioTransport", autospec=True) as stdio,
+    ):
+        host._build_transport({"command": "npx", "args": ["-y", "pkg"], "env": {}})
+    kwargs = stdio.call_args.kwargs
+    assert kwargs["command"] == child_user.SETPRIV
+    assert kwargs["args"][-3:] == ["npx", "-y", "pkg"]
+    assert kwargs["env"]["HOME"] == "/data/cache/s1"
+
+    # The docker runner gets no cache dir: its CLI keeps root and the daemon socket.
+    with (
+        patch.dict(host.os.environ, {"PATH": "/bin"}, clear=True),
+        patch.object(host, "_SharedStdioTransport", autospec=True) as stdio,
+    ):
+        host._build_transport({"command": "docker", "args": ["run"], "env": {}, "minimal_env": True})
+    assert stdio.call_args.kwargs["command"] == "docker"
+
+
+def test_prepare_hides_the_data_dir_and_hands_over_child_dirs(child_uid, tmp_path, monkeypatch):
+    data = tmp_path.resolve() / "data"
+    (data / "oauth").mkdir(parents=True)
+    (data / "env.key").write_text("k")
+    (data / "env.key").chmod(0o644)
+    (data / "mcpelevator.db").write_text("")
+    (data / "cache" / "s1").mkdir(parents=True)
+    (data / "cache" / "s1" / "model.bin").write_text("")
+    monkeypatch.setenv("MCPE_DATA_DIR", str(data))
+    monkeypatch.setenv("npm_config_cache", str(data / ".npm-cache"))
+    monkeypatch.delenv("MCPE_DB_PATH", raising=False)
+    get_settings.cache_clear()
+
+    owners: dict[str, tuple[int, int]] = {}
+
+    def record(path, uid, gid):
+        owners[os.fspath(path)] = (uid, gid)
+
+    old_umask = os.umask(0o022)
+    try:
+        with (
+            patch.object(os, "geteuid", return_value=0),
+            patch.object(os, "access", return_value=True),
+            patch.object(os, "chown", record),
+            patch.object(os, "lchown", record),
+        ):
+            child_user.prepare()
+        assert os.umask(0o022) == 0o077
+    finally:
+        os.umask(old_umask)
+
+    def mode(path):
+        return stat.S_IMODE(path.stat().st_mode)
+
+    assert mode(data) == 0o711
+    assert mode(data / "env.key") == 0o600
+    assert mode(data / "oauth") & 0o077 == 0
+    for private in ("", "env.key", "oauth", "mcpelevator.db"):
+        assert owners[str(data / private).rstrip("/")] == (0, 0)
+    for child_owned in ("cache", "cache/s1", "cache/s1/model.bin", "repos", ".npm-cache"):
+        assert owners[str(data / child_owned)] == (99, 100)
+    assert (data / "repos").is_dir() and (data / ".npm-cache").is_dir()

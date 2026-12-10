@@ -99,6 +99,12 @@ class Settings(BaseSettings):
     # MCPE_DOCKER_RUNNER=true. Seeds only when the setting has never been written; the
     # Settings UI is authoritative afterwards.
     docker_runner: bool = False
+    # Run every npx/uvx/command server's processes (setup, checkout and health shells, and
+    # the server itself) as this unprivileged UID/GID instead of the control plane's root
+    # (app.runners.child_user). Off by default. MCPE_CHILD_GID defaults to the UID. Setup
+    # scripts can no longer apt-get install; use MCPE_APT_PACKAGES instead.
+    child_uid: int | None = None
+    child_gid: int | None = None
     # Provision the built-in mcpelevator MCP server (the control plane as MCP, at
     # /s/mcpelevator/mcp) on boot when it's missing. MCPE_CONTROL_MCP=false skips that;
     # an existing one is left as is. Turn it off in Settings instead.
@@ -110,6 +116,13 @@ class Settings(BaseSettings):
     # Optional instance-wide lifecycle event destination and its dedicated credential.
     lifecycle_subscriber_url: AnyHttpUrl | None = None
     lifecycle_subscriber_token: SecretStr | None = None
+
+    @field_validator("child_uid", "child_gid")
+    @classmethod
+    def _unprivileged_child_id(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            raise ValueError("must be a non-root id (above 0)")
+        return value
 
     @field_validator("lifecycle_subscriber_url", mode="before")
     @classmethod

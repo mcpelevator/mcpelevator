@@ -907,6 +907,7 @@ Restart with `MCPE_PLUGIN_RECOVERY=false`. The admin who previewed an upgrade ca
 | `MCPE_MINT_ADMIN_TOKEN` | `false` | Force-mint a fresh admin token on boot and print it (recovery for a lost token); unset after grabbing it |
 | `MCPE_ALLOW_PRIVATE_LAN` | `false` | First-boot seed for the LAN-access setting (headless bootstrap); see **Security** |
 | `MCPE_DOCKER_RUNNER` | `false` | First-boot seed for the (root-equivalent) docker-runner setting; needs the Docker socket mounted or a dind sidecar |
+| `MCPE_CHILD_UID` / `MCPE_CHILD_GID` | _(unset)_ | Run every npx/uvx/command server's processes (setup, checkout and health shells, and the server) as this unprivileged UID/GID via `setpriv`, with no supplementary groups and `no_new_privs`, instead of as root. The GID defaults to the UID. At boot the data directory becomes private to root and the server caches and checkouts are handed to that user. Setup scripts can no longer `apt-get install` (use `MCPE_APT_PACKAGES`). See [docs/security.md](docs/security.md) |
 | `MCPE_CATALOG_MIRROR` | `true` | Keep a local copy of each catalog directory, synced in the background, so browsing survives an upstream outage; `false` always asks the upstream live |
 | `MCPE_GLAMA_API_KEY` | _(none)_ | API key for the Glama directory ([create one](https://glama.ai/settings/api-keys)); the catalog only offers Glama when it's set |
 | `MCPE_CONTROL_MCP` | `true` | Provision the built-in mcpelevator MCP server on boot when it's missing; `false` skips that (an existing one stays, turn it off in Runtime) |

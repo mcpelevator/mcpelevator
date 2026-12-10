@@ -58,6 +58,7 @@ from app.plugins import controllers, controller_routes
 from app.plugins.endpoint_routing import EndpointRouting
 from app.proxy.router import router as proxy_router
 from app.registry import service
+from app.runners import child_user
 from app.registry import settings as runtime_settings
 from app.supervisor.supervisor import Supervisor
 from app.util import dashboard_login_url
@@ -214,6 +215,7 @@ async def lifespan(app: FastAPI):
     else:
         logconfig.configure()
     logconfig.quiet_client_disconnects()
+    child_user.prepare()  # before init_db, so a new database is created private to root
     init_db()
     app.state.public_url_key = public_url.installation_key()
     with Session(get_engine()) as session:

@@ -68,6 +68,11 @@ services:
       # Isolation model (B): target the dind sidecar's daemon instead of a host socket.
       # Uncomment together with the `dind` service below and run `--profile docker-dind`.
       # - DOCKER_HOST=tcp://dind:2375
+      # Run every npx/uvx/command server as an unprivileged user instead of root, so a
+      # compromised package can't read mcpelevator's keys or use a mounted Docker socket.
+      # Setup scripts then can't apt-get install (use MCPE_APT_PACKAGES). See docs/security.md.
+      # - MCPE_CHILD_UID=1000
+      # - MCPE_CHILD_GID=1000
       # Global Debian packages installed before mcpelevator starts (space-separated), not
       # per-server setup_script. build-essential, cmake, go, and rust are already in the
       # image. Adds startup time after a container recreate; a failed install warns and

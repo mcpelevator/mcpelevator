@@ -39,6 +39,7 @@ from app.account_setup.runtime import profile_key
 from app.outcomes.calls import observe
 from app.runners import build_spec
 from app.runners import cache as server_cache
+from app.runners import child_user
 from app.runners import repo as repo_checkout
 from app.runners.base import ProcessSpec
 from app.runners.docker import DOCKER_BIN, server_label
@@ -492,6 +493,7 @@ class ServerUnit:
         if self.cache_dir is not None:
             try:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
+                child_user.own(self.cache_dir)
             except OSError as exc:
                 # Best effort: tools create their cache dir themselves; this only spares
                 # the ones that don't.
@@ -533,9 +535,9 @@ class ServerUnit:
             repo_checkout.stamp_path(settings.data_dir, self.id),
         )
         # The checkout's parent must exist before the shell can cd anywhere near it.
-        repo_checkout.checkout_dir(settings.data_dir, self.id).parent.mkdir(
-            parents=True, exist_ok=True
-        )
+        repos = repo_checkout.checkout_dir(settings.data_dir, self.id).parent
+        repos.mkdir(parents=True, exist_ok=True)
+        child_user.own(repos)
         await self._run_shell(
             "checkout",
             script,
@@ -579,10 +581,7 @@ class ServerUnit:
         try:
             async with asyncio.timeout(timeout):
                 self.setup_proc = await asyncio.create_subprocess_exec(
-                    "/bin/sh",
-                    "-e",
-                    "-c",
-                    DPKG_REPAIR_PREAMBLE + script,
+                    *self._child_argv("/bin/sh", "-e", "-c", DPKG_REPAIR_PREAMBLE + script),
                     cwd=cwd,
                     env=self._effective_child_env(),
                     stdout=asyncio.subprocess.PIPE,
@@ -805,10 +804,7 @@ class ServerUnit:
         buf = bytearray()
         dropped = False
         proc = await asyncio.create_subprocess_exec(
-            "/bin/sh",
-            "-e",
-            "-c",
-            DPKG_REPAIR_PREAMBLE + command,
+            *self._child_argv("/bin/sh", "-e", "-c", DPKG_REPAIR_PREAMBLE + command),
             cwd=self._effective_child_cwd(),
             env=self._effective_child_env(),
             stdin=asyncio.subprocess.DEVNULL,
@@ -1154,7 +1150,11 @@ class ServerUnit:
         # Same cache as the launched child, so a setup script's `npx playwright install` or
         # model download lands where the server will look. The server's env still wins.
         cache = server_cache.cache_env(self.cache_dir) if self.cache_dir is not None else {}
-        return {**base, **cache, **self.spec.env}
+        return {**base, **cache, **child_user.env(self.cache_dir), **self.spec.env}
+
+    def _child_argv(self, *argv: str) -> list[str]:
+        # Only a local runner's shells run third-party code; they drop to MCPE_CHILD_UID.
+        return child_user.wrap(argv) if self.cache_dir is not None else list(argv)
 
     def _effective_child_cwd(self) -> str:
         settings = get_settings()
