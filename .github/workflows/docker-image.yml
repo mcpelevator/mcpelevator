@@ -218,19 +218,25 @@ jobs:
           if grep -Fxq -- "$TAG" <<< "$published"; then
             exit 0 # Existing stable releases can still be rebuilt.
           fi
-          highest=$(printf '%s\n' "$published" | awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' | sort -V | tail -n 1)
-          if [ -n "$highest" ] && [ "$(printf '%s\n' "$TAG" "$highest" | sort -V | tail -n 1)" != "$TAG" ]; then
-            highest_sha=$(git rev-parse --verify "refs/tags/${highest}^{commit}")
-            if git merge-base --is-ancestor "$highest_sha" "$GITHUB_SHA"; then
-              echo "::error::Refusing to publish ${TAG} from the ${highest} release line. Use a higher version."
-              exit 1
-            else
-              ancestry_status=$?
-              if [ "$ancestry_status" -ne 1 ]; then
-                exit "$ancestry_status"
+          # Compare against every higher stable tag, not just the newest.
+          # A stale checkout can include an earlier release from the current line.
+          higher=$(printf '%s\n' "$published" "$TAG" |
+            awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' |
+            sort -Vu | awk -v candidate="$TAG" 'seen { print } $0 == candidate { seen = 1 }')
+          if [ -n "$higher" ]; then
+            while IFS= read -r release_tag; do
+              release_sha=$(git rev-parse --verify "refs/tags/${release_tag}^{commit}")
+              if git merge-base --is-ancestor "$release_sha" "$GITHUB_SHA"; then
+                echo "::error::Refusing to publish ${TAG} from the ${release_tag} release line. Use a higher version."
+                exit 1
+              else
+                ancestry_status=$?
+                if [ "$ancestry_status" -ne 1 ]; then
+                  exit "$ancestry_status"
+                fi
               fi
-              echo "Allowing ${TAG} on a separate maintenance line."
-            fi
+            done <<< "$higher"
+            echo "Allowing ${TAG} on a separate maintenance line."
           fi
 
       - name: Write release notes and publish the release
