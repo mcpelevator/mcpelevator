@@ -1229,7 +1229,7 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
 
       It creates the row with `status="running"`, `snapshot=from_profile(...)`, and `title=prompt[:80]`. It spawns `self._task(run_id, prompt=prompt)` and returns the row.
     - `async def send(self, run_id, principal, prompt) -> AgentRun`. Continues a finished chat run (status `succeeded`/`failed`/`cancelled`/`stopped_by_limit`/`timed_out`) with the stored history. 409 if it is `running` or `awaiting_approval`; 429 when no execution slot is free.
-    - `async def cancel(self, run_id, principal) -> None`. A running run: cancels the task; the status becomes `cancelled`. A paused run: `async def _cancel_paused(self, run_id) -> bool` (True when it cancelled), in one transaction: the conditional `UPDATE agentrun SET status='cancelled', deferred=NULL, finished_at=:now WHERE id=:run_id AND status='awaiting_approval'`; only when its rowcount is 1 does the same transaction also run `UPDATE agentapproval SET status='cancelled', reason='run cancelled' WHERE run_id=:run_id AND status='pending'` and append the cancelled batch's replies to `history` (below). When the rowcount is 0 (a resume claimed the run first, or it was never paused), the transaction changes nothing, and `cancel` falls through to the running-run branch, so a run that resumed in between is cancelled as a running run. When it is 1, a resume waiting for a slot loses its claim, and no pending approval outlives the pause it belonged to, so a later `send` → pause → answer is never held back by an old batch (Task 14 counts the run's pending approvals). The appended replies are one `ModelRequest` holding, for each call in the cancelled batch, `ToolReturnPart(tool_name, "not run: the run was cancelled", tool_call_id)`, so the stored history ends with every call answered and a later `send` can add a user prompt to it. Answering a cancelled approval is 409 `"this approval was already answered"`.
+    - `async def cancel(self, run_id, principal) -> None`, in order: (1) the paused-run branch below; when it cancelled, done. (2) Otherwise, when `self._executing.get(run_id)` holds a task (the one execution that claimed the run: `start`, `send` or a `resume` after its claim registers its task there and removes it in a `finally`), cancel it and await it; its `CancelledError` exit writes `cancelled` with the conditional `UPDATE agentrun SET status='cancelled', … WHERE id=:run_id AND status='running'`, so a run that finished just before can't be overwritten. (3) Otherwise the run is finished: nothing changes and the call raises 409 `"this run is not running"`. A paused run: `async def _cancel_paused(self, run_id) -> bool` (True when it cancelled), in one transaction: the conditional `UPDATE agentrun SET status='cancelled', deferred=NULL, finished_at=:now WHERE id=:run_id AND status='awaiting_approval'`; only when its rowcount is 1 does the same transaction also run `UPDATE agentapproval SET status='cancelled', reason='run cancelled' WHERE run_id=:run_id AND status='pending'` and append the cancelled batch's replies to `history` (below). When the rowcount is 0 (a resume claimed the run first, or it was never paused), the transaction changes nothing and `cancel` goes on to step (2), so a run that resumed in between is cancelled as a running run and a finished run reaches step (3). When it is 1, a resume waiting for a slot loses its claim, and no pending approval outlives the pause it belonged to, so a later `send` → pause → answer is never held back by an old batch (Task 14 counts the run's pending approvals). The appended replies are one `ModelRequest` holding, for each call in the cancelled batch, `ToolReturnPart(tool_name, "not run: the run was cancelled", tool_call_id)`, so the stored history ends with every call answered and a later `send` can add a user prompt to it. Answering a cancelled approval is 409 `"this approval was already answered"`.
     - `async def resume(self, run_id: str) -> None`. The sole owner of a paused run's claim; it builds the deferred results itself after claiming (Task 14).
     - `def recover_on_boot(self) -> None`. `running` → `failed` with `"interrupted by restart"`; `awaiting_approval` is left alone.
     - `async def run_forever(self) -> None`. Every 60 s it expires approvals (Task 14) and deletes finished runs (and their approvals) older than `agent_run_retention_days`.
@@ -1469,13 +1469,19 @@ def test_cancel_retires_a_paused_batch_so_a_later_pause_resumes(client, destruct
     assert server_exists(a_id) and not server_exists(b_id)
     assert answer_status(old.id, approve=True) == (409, "this approval was already answered")
 
-def test_cancel_after_a_resume_claimed_the_run_changes_nothing(client, destructive_profile, server):
+def test_cancel_after_a_resume_claimed_the_run_cancels_it_as_running(client, destructive_profile, server, admin_principal):
     scripted(call("delete_server", {"server_id": server}), slow(text("deleted")))
     run = start(...); wait_status(run.id, "awaiting_approval"); answer(pending(run)[0].id, approve=True)
-    wait_status(run.id, "running"); history = run_row(run.id).history
-    client.portal.call(app.state.agent._cancel_paused, run.id)  # the paused-run branch, after the claim
-    assert run_row(run.id).history == history and "not run: the run was cancelled" not in history
-    assert approvals(run.id)[0].status == "approved"
+    wait_status(run.id, "running")
+    assert client.portal.call(app.state.agent._cancel_paused, run.id) is False  # the claim won: nothing written
+    client.portal.call(app.state.agent.cancel, run.id, admin_principal)
+    row = run_row(run.id); assert row.status == "cancelled" and run.id not in app.state.agent._executing
+    assert "not run: the run was cancelled" not in row.history and approvals(run.id)[0].status == "approved"
+
+def test_cancel_never_overwrites_a_finished_run(client, admin_profile, admin_principal):
+    scripted(text("hello")); run = wait_status(start(...).id, "succeeded")
+    with pytest.raises(HTTPException) as e: client.portal.call(app.state.agent.cancel, run.id, admin_principal)
+    assert e.value.status_code == 409 and run_row(run.id).status == "succeeded"
 
 def test_approve_runs_the_call_and_continues(client, destructive_profile, server, admin_principal):
     ...; answer(a.id, approve=True); wait_status(run.id, "succeeded"); assert not server_exists(server)
