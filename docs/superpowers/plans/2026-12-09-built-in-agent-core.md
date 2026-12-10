@@ -197,7 +197,7 @@ def test_fastmcp_was_not_capped():
     - `error: str | None`, `title: str`, `page_context: dict | None`
     - `history: str = "[]"` (`ModelMessagesTypeAdapter` JSON)
     - `deferred: str | None` (`TypeAdapter(DeferredToolRequests)` JSON)
-    - `pause_seq: int = 0` (incremented by each `_pause`; its approvals carry it as `batch`)
+    - `pause_seq: int = 0` (incremented by each `_pause` in the same write that inserts its approvals, which carry the incremented value as `batch`)
     - `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `requests`, `tool_calls` (all `int = 0`)
     - `cost_estimate: float | None`
     - `exec_seconds: float = 0` (wall-clock time spent executing, summed across resumes)
