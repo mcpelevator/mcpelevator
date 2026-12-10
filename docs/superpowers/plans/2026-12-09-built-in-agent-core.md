@@ -1318,12 +1318,14 @@ def test_secret_in_a_call_that_never_paused_is_stored_sealed(client, write_profi
     assert "private-value" not in row.history and "private-value" not in json.dumps(captured_events.all())
 
 def test_a_later_update_making_a_binding_public_never_unseals_an_earlier_call(client, write_profile, remote_server_with_sealed_notes, captured_events):
-    sid = remote_server_with_sealed_notes  # a remote server whose NOTES binding is already sealed
+    sid = remote_server_with_sealed_notes  # a remote server with env {"NOTES": seal("old")} and required_env [] (sealed, not a declared binding)
     scripted(call("update_server", {"server_id": sid, "changes": {"env": {"NOTES": "first-private"}}}),
              call("update_server", {"server_id": sid, "changes": {"env": {"NOTES": "now-public"}, "secret_env": []}}), text("done"))
     row = wait_status(start(...).id, "succeeded")
     assert "first-private" not in row.history and "first-private" not in json.dumps(captured_events.all())
-    assert "now-public" in row.history  # the second call ran against a binding it had made public
+    # secret_env [] on a non-required key makes it public (test_null_secret_env_means_omitted_and_empty_list_means_none),
+    # so the second call is recorded in the clear; a required binding would be sealed whatever secret_env says
+    assert "now-public" in row.history and get_server(sid).env["NOTES"] == "now-public"
 
 @pytest.mark.parametrize("stop", ["cancel", "usage_limit", "restart"])
 def test_a_masked_result_is_stored_masked_when_the_run_stops_right_after_it(client, remote_masked_profile, server_with_secret, captured_events, stop):
