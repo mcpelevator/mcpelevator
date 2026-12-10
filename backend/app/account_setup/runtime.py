@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app import sealed
 from app.config import get_settings, is_control_plane_env_var
-from app.runners import build_spec, cache
+from app.runners import build_spec, cache, child_user
 from app.runners import repo as checkout
 from fastapi import HTTPException
 
@@ -56,11 +56,13 @@ class Desktop:
             for k, v in os.environ.items()
             if not is_control_plane_env_var(k) and k not in checkout.FOREIGN_ENV
         }
+        home = cache.cache_dir(data, server.id)
         return cls(
             checkout.checkout_dir(data, server.id),
             {
                 **inherited,
-                **cache.cache_env(cache.cache_dir(data, server.id)),
+                **cache.cache_env(home),
+                **child_user.env(home),
                 **spec.env,
             },
         )
@@ -68,7 +70,8 @@ class Desktop:
     async def run(self, argv, *, directory=None, timeout=30):
         try:
             process = await asyncio.create_subprocess_exec(
-                *argv,
+                # The same unprivileged user as the server's own processes, when set.
+                *child_user.wrap(argv),
                 cwd=directory or self.root,
                 env=self.env,
                 start_new_session=True,
@@ -135,6 +138,11 @@ class Desktop:
 
     async def build(self, server, provider):
         self.root.parent.mkdir(parents=True, exist_ok=True)
+        child_user.own(self.root.parent)
+        # The derived per-server dir, never the env's XDG_CACHE_HOME: a server can set that.
+        home = cache.cache_dir(get_settings().data_dir, server.id)
+        home.mkdir(parents=True, exist_ok=True)
+        child_user.own(home)
         script = checkout.checkout_script(
             provider.repo_url,
             provider.repo_ref,

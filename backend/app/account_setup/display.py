@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from app.runners import child_user
+
 
 @asynccontextmanager
 async def private_display():
@@ -18,6 +20,10 @@ async def private_display():
         authority.write_bytes(
             b"\xff\xff" + b"".join(len(v).to_bytes(2, "big") + v for v in fields)
         )
+        # The sign-in command runs as the child user when MCPE_CHILD_UID is set: it reads
+        # the cookie and uses the directory as TMPDIR. Xvfb, as root, reads it either way.
+        child_user.own(Path(directory))
+        child_user.own(authority)
         process = await asyncio.create_subprocess_exec(
             "Xvfb",
             "-displayfd",

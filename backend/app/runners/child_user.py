@@ -15,6 +15,7 @@ each other.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 from collections.abc import Sequence
@@ -25,6 +26,10 @@ from app.runners.cache import cache_root
 from app.runners.repo import REPOS_DIRNAME
 
 SETPRIV = "/usr/bin/setpriv"
+# Root-only, in the data dir: the ids and child roots of the last full chown, so a boot
+# with nothing changed skips the walk. Removed when the option is off, since root then
+# writes into those directories again.
+_MARKER = ".child-user"
 # Image-wide caches every local child writes to (see the Dockerfile's ENV).
 _SHARED_CACHE_ENV = ("npm_config_cache", "UV_CACHE_DIR")
 
@@ -85,6 +90,8 @@ def prepare() -> None:
     root and give the child user its own directories. No-op when the option is off."""
     who = ids()
     if who is None:
+        with contextlib.suppress(OSError):
+            (get_settings().data_dir.resolve() / _MARKER).unlink()
         return
     if os.geteuid() != 0:
         raise RuntimeError("MCPE_CHILD_UID needs mcpelevator to run as root, as it does in the image")
@@ -96,10 +103,18 @@ def prepare() -> None:
     data = settings.data_dir.resolve()
     data.mkdir(parents=True, exist_ok=True)
     roots = child_roots(data)
+    db = settings.resolved_db_path.resolve()
+    for root in roots:
+        # A cache env var pointed at the data dir (or above it), or a database inside a
+        # child root, would hand the keys and the registry to the child user.
+        if data.is_relative_to(root) or db.is_relative_to(root):
+            raise RuntimeError(
+                f"MCPE_CHILD_UID: {root} would give the child user the data directory or "
+                f"the database; move it (npm_config_cache, UV_CACHE_DIR, MCPE_DB_PATH)"
+            )
     # Traversable, not listable, so children reach their own directories and nothing else.
     os.chown(data, 0, 0)
     os.chmod(data, 0o711)
-    db = settings.resolved_db_path.resolve()
     private = {entry for entry in data.iterdir() if entry not in roots}
     private |= {Path(f"{db}{suffix}") for suffix in ("", "-wal", "-shm")}
     for entry in private:
@@ -108,14 +123,20 @@ def prepare() -> None:
         os.lchown(entry, 0, 0)
         if not entry.is_symlink():
             os.chmod(entry, stat.S_IMODE(entry.stat().st_mode) & 0o700)
+    marker = data / _MARKER
+    done = " ".join([f"{who[0]}:{who[1]}", *sorted(map(str, roots))])
     for root in roots:
         root.mkdir(parents=True, exist_ok=True)
+        os.lchown(root, *who)  # cheap, and covers a root deleted since the last walk
+    if marker.is_file() and marker.read_text() == done:
+        return
+    for root in roots:
         _chown_tree(root, *who)
+    marker.write_text(done)
 
 
 def _chown_tree(root: Path, uid: int, gid: int) -> None:
-    # ponytail: walks every cached file on each boot; skip subtrees already owned if a big
-    # cache makes startup slow. lchown and no followlinks: a child can plant symlinks here.
+    # lchown and no followlinks: a child can plant symlinks here.
     os.lchown(root, uid, gid)
     for dirpath, dirnames, filenames in os.walk(root):
         for name in (*dirnames, *filenames):

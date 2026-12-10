@@ -230,8 +230,9 @@ supplying the admin token through a non-environment channel.
 
 **Separate UID (`MCPE_CHILD_UID`, opt-in).** Set `MCPE_CHILD_UID` (and optionally
 `MCPE_CHILD_GID`, which defaults to the UID) and every npx/uvx/command child (the setup,
-checkout and health shells and the stdio server) starts through `setpriv` as that user, with no
-supplementary groups, no inheritable capabilities and `no_new_privs` (`app.runners.child_user`).
+checkout and health shells, the stdio server, and an account-setup build or sign-in command)
+starts through `setpriv` as that user, with no supplementary groups, no inheritable capabilities
+and `no_new_privs` (`app.runners.child_user`).
 A different UID can't read the control plane's or the bridge's `/proc/<pid>/environ`, and
 without the socket's group it can't use a mounted `/var/run/docker.sock`. At boot the data
 directory is set to `0711` and every entry in it except the child roots (`cache/`, `repos/`, the

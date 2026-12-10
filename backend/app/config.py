@@ -117,6 +117,12 @@ class Settings(BaseSettings):
     lifecycle_subscriber_url: AnyHttpUrl | None = None
     lifecycle_subscriber_token: SecretStr | None = None
 
+    @field_validator("child_uid", "child_gid", mode="before")
+    @classmethod
+    def _blank_child_id(cls, value: object) -> object:
+        # A blank variable (an Unraid template field left empty) means off.
+        return None if isinstance(value, str) and not value.strip() else value
+
     @field_validator("child_uid", "child_gid")
     @classmethod
     def _unprivileged_child_id(cls, value: int | None) -> int | None:
