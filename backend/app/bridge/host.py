@@ -1262,6 +1262,7 @@ class _HandshakeOnceProxyClient(_TurnAwareProxyClient):
 from app.config import is_control_plane_env_var as _is_control_plane_env_var  # noqa: E402
 from app.runners.repo import FOREIGN_ENV as _CHECKOUT_FOREIGN_ENV  # noqa: E402
 from app.runners import cache as _server_cache  # noqa: E402
+from app.runners import child_user as _child_user  # noqa: E402
 from app.runners.docker import (  # noqa: E402
     is_forbidden_container_env as _is_forbidden_container_env,
     is_reserved_docker_env as _is_reserved_docker_env,
@@ -1314,7 +1315,7 @@ def _child_env(spec: dict) -> dict[str, str]:
     # bridge's env: XDG_CACHE_HOME / PLAYWRIGHT_BROWSERS_PATH, unless the server sets them.
     cache_dir = os.environ.get(_server_cache.BRIDGE_ENV_KEY)
     cache = _server_cache.cache_env(cache_dir) if cache_dir else {}
-    return {**base, **cache, **server_env}
+    return {**base, **cache, **_child_user.env(bool(cache_dir)), **server_env}
 
 
 def _build_oauth_auth(oauth: dict):
@@ -2263,10 +2264,16 @@ def _build_transport(spec: dict):
         return StreamableHttpTransport(url=spec["command"], headers=headers, auth=auth)
     if kind == "sse":
         return SSETransport(url=spec["command"], headers=headers, auth=auth)
+    argv = [spec["command"], *(spec.get("args") or [])]
+    env = _child_env(spec)
+    if os.environ.get(_server_cache.BRIDGE_ENV_KEY):
+        # A local runner (only those get a cache dir): drop to MCPE_CHILD_UID when set.
+        # Never the docker runner's CLI, which needs the daemon socket.
+        argv, env = _child_user.wrap(argv, env)
     return _SharedStdioTransport(
-        command=spec["command"],
-        args=list(spec.get("args") or []),
-        env=_child_env(spec),
+        command=argv[0],
+        args=argv[1:],
+        env=env,
         cwd=spec.get("cwd") or None,
         serialize_client_requests=bool(spec.get("serialize_client_requests")),
         attach_stderr_on_error=bool(spec.get("attach_stderr_on_error")),

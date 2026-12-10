@@ -40,12 +40,31 @@ if [ -n "${MCPE_APT_PACKAGES:-}" ]; then
     fi
 fi
 
+# MCPE_CHILD_UID needs a passwd entry: dbus-daemon (and ssh, git) refuse a UID without
+# one, and the image only has the stock system users. Numeric ids only; the app rejects
+# anything else at boot. MCPE_TEST_ETC is for the test suite only.
+etc=${MCPE_TEST_ETC:-/etc}
+if [ -n "${MCPE_CHILD_UID:-}" ]; then
+    child_gid=${MCPE_CHILD_GID:-$MCPE_CHILD_UID}
+    case "$MCPE_CHILD_UID$child_gid" in
+        *[!0-9]*) ;;
+        *)
+            getent group "$child_gid" > /dev/null || echo "mcpe-child:x:$child_gid:" >> "$etc/group"
+            getent passwd "$MCPE_CHILD_UID" > /dev/null || echo \
+                "mcpe-child:x:$MCPE_CHILD_UID:$child_gid::${MCPE_DATA_DIR:-/data}/home:/usr/sbin/nologin" \
+                >> "$etc/passwd"
+            ;;
+    esac
+fi
+
 # A standard container has no login session to unlock Secret Service. Share one
 # Unix session bus with setup and serving processes; keep the keyring on /data.
+# shellcheck disable=SC2086  # $drop below is empty or a word-split setpriv prefix
 start_account_vault() (
     set -e
     umask 077
-    vault=${MCPE_DATA_DIR:-/data}/account-vault
+    data=${MCPE_DATA_DIR:-/data}
+    vault=$data/account-vault
     mkdir -p "$vault"
     if [ ! -f "$vault/unlock" ]; then
         fresh=$(mktemp "$vault/.unlock.XXXXXX")
@@ -55,11 +74,21 @@ start_account_vault() (
         ln "$fresh" "$vault/unlock" || test -f "$vault/unlock"
     fi
     runtime=$(mktemp -d "${TMPDIR:-/tmp}/mcpe-vault.XXXXXX")
+    # With MCPE_CHILD_UID, servers run as that user, so the vault must too or they can't
+    # reach the bus. setpriv gets env -i's clean environment; a blank GID means the UID.
+    drop=
+    if [ -n "${MCPE_CHILD_UID:-}" ]; then
+        uid=$MCPE_CHILD_UID
+        gid=${MCPE_CHILD_GID:-$uid}
+        chmod 0711 "$data"
+        chown -R "$uid:$gid" "$vault" "$runtime"
+        drop="setpriv --reuid=$uid --regid=$gid --clear-groups --inh-caps=-all --no-new-privs --"
+    fi
     # Keep control-plane credentials out of these long-lived processes.
     bus=$(env -i PATH="$PATH" HOME="$vault" XDG_DATA_HOME="$vault" XDG_RUNTIME_DIR="$runtime" \
-        dbus-daemon --session --fork --print-address=1 --address="unix:path=$runtime/bus")
+        $drop dbus-daemon --session --fork --print-address=1 --address="unix:path=$runtime/bus")
     env -i PATH="$PATH" HOME="$vault" XDG_DATA_HOME="$vault" XDG_RUNTIME_DIR="$runtime" \
-        DBUS_SESSION_BUS_ADDRESS="$bus" gnome-keyring-daemon --daemonize --unlock --components=secrets \
+        DBUS_SESSION_BUS_ADDRESS="$bus" $drop gnome-keyring-daemon --daemonize --unlock --components=secrets \
         < "$vault/unlock" > /dev/null
     printf '%s' "$bus"
 )
