@@ -597,7 +597,7 @@ Put the shared fixtures (`admin_client`, `member_client` with enforcement on and
   - `HOSTED_TOOL_FIELDS = frozenset({"health_check_tool", "health_check_arguments"})`. Plan 1 refuses these; Plan 2 gates them as invocations.
   - `def is_host_code(tool: str, args: dict, stored_runner: str | None) -> bool`:
     - `create_server`: `args["spec"].get("runner", "npx") in policy.LOCAL_RUNNERS`.
-    - `update_server`: any field in `args["changes"]` outside `SAFE_SERVER_FIELDS`, when `stored_runner` (or `changes["runner"]`) is in `policy.LOCAL_RUNNERS`, or when `stored_runner is None` (unknown server: fail closed).
+    - `update_server`: any field in `args["changes"]` outside `SAFE_SERVER_FIELDS`, when EITHER runner is local: `stored_runner in policy.LOCAL_RUNNERS or changes.get("runner") in policy.LOCAL_RUNNERS`, or when `stored_runner is None` (unknown server: fail closed). Both are checked, never `stored_runner or changes["runner"]`: `service.update_server` accepts a runner change, so a remote server moved to `command` with a host command is host code even though its stored runner is remote, and a local server moved to `remote` still had its old launch config in reach of the same write.
     - `clone_server`: `stored_runner in LOCAL_RUNNERS or stored_runner is None`.
     - `import_servers`: any entry with a `command` key (an `mcpServers` paste), or any `mcpelevator.servers` entry whose `runner` is local.
     - `import_server_definition`, `commit_blueprint`, `install_from_catalog`, `install_from_repository`: always `True`, since the created runner can't be read from the arguments.
@@ -643,6 +643,8 @@ def test_every_server_field_is_safe_or_host_code_or_hosted_tool():
     ({"name": "n", "disabled_tools": ["a"]}, "npx", False),
     ({"command": "https://new.example/mcp"}, "remote", False),
     ({"runner": "command", "command": "sh"}, "remote", True),
+    ({"runner": "docker", "command": "img"}, "remote", True),
+    ({"runner": "remote", "command": "https://u.example/mcp"}, "npx", True),
     ({"name": "n"}, None, True),
 ])
 def test_update_server_host_code(changes, runner, expected):
@@ -850,6 +852,10 @@ def test_destructive_call_defers(client, admin):
 def test_host_code_update_defers_but_safe_update_does_not(client, admin, npx_server):
     assert deferred(run_agent(client, policy(tier="write"), script=call("update_server", {"server_id": npx_server, "changes": {"setup_script": "x"}})))
     assert not deferred(run_agent(client, policy(tier="write"), script=call("update_server", {"server_id": npx_server, "changes": {"name": "n2"}})))
+
+def test_remote_to_local_update_defers_on_a_write_profile(client, admin, remote_server):
+    out = run_agent(client, policy(tier="write"), script=call("update_server", {"server_id": remote_server, "changes": {"runner": "command", "command": "sh", "args": ["-c", "id"]}}))
+    assert deferred(out) and server_row(remote_server).runner == "remote"
 
 def test_confirm_skip_and_add(client, admin):
     ...  # skip delete_server -> runs without deferral; add list_servers -> defers
