@@ -42,16 +42,17 @@ fi
 
 # MCPE_CHILD_UID needs a passwd entry: dbus-daemon (and ssh, git) refuse a UID without
 # one, and the image only has the stock system users. Numeric ids only; the app rejects
-# anything else at boot.
+# anything else at boot. MCPE_TEST_ETC is for the test suite only.
+etc=${MCPE_TEST_ETC:-/etc}
 if [ -n "${MCPE_CHILD_UID:-}" ]; then
     child_gid=${MCPE_CHILD_GID:-$MCPE_CHILD_UID}
     case "$MCPE_CHILD_UID$child_gid" in
         *[!0-9]*) ;;
         *)
-            getent group "$child_gid" > /dev/null || echo "mcpe-child:x:$child_gid:" >> /etc/group
+            getent group "$child_gid" > /dev/null || echo "mcpe-child:x:$child_gid:" >> "$etc/group"
             getent passwd "$MCPE_CHILD_UID" > /dev/null || echo \
                 "mcpe-child:x:$MCPE_CHILD_UID:$child_gid::${MCPE_DATA_DIR:-/data}/home:/usr/sbin/nologin" \
-                >> /etc/passwd
+                >> "$etc/passwd"
             ;;
     esac
 fi

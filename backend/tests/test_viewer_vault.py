@@ -84,3 +84,44 @@ def test_vault_runs_as_the_child_user_when_servers_do(tmp_path):
     ]
     assert all(line.startswith(drop) for line in lines[1:])
     assert data.stat().st_mode & 0o777 == 0o711
+
+
+def test_child_uid_gets_a_passwd_entry_only_when_missing(tmp_path):
+    """dbus-daemon refuses a UID with no passwd entry, and the image has only the stock
+    system users: a missing id gets one, an existing one is left alone."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    # getent reads the test's /etc stand-in: found when a line has the id third.
+    getent = tools / "getent"
+    getent.write_text(
+        '#!/bin/sh\ncut -d: -f3 "$MCPE_TEST_ETC/$1" | grep -qx "$2"\n'
+    )
+    getent.chmod(0o755)
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    entrypoint = Path(__file__).parents[2] / "scripts/docker-entrypoint.sh"
+
+    def boot(uid, gid=""):
+        env = {
+            "MCPE_TEST_ETC": str(etc),
+            "MCPE_DATA_DIR": "/data",
+            "MCPE_CHILD_UID": uid,
+            "MCPE_CHILD_GID": gid,
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/elsewhere",  # skip the vault
+            "PATH": f"{tools}:{os.environ['PATH']}",
+        }
+        subprocess.run(["sh", str(entrypoint), "true"], env=env, check=True)
+
+    (etc / "passwd").write_text("nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n")
+    (etc / "group").write_text("users:x:100:\nnogroup:x:65534:\n")
+    boot("99", "100")
+    assert (etc / "passwd").read_text().splitlines()[1:] == [
+        "mcpe-child:x:99:100::/data/home:/usr/sbin/nologin",
+    ]
+    assert (etc / "group").read_text() == "users:x:100:\nnogroup:x:65534:\n"  # 100 exists
+
+    before = ((etc / "passwd").read_text(), (etc / "group").read_text())
+    boot("99", "100")  # a restart: both now exist
+    boot("65534")  # Debian's nobody, and its group
+    boot("1x")  # not a number: the app refuses it at boot, /etc is left alone
+    assert ((etc / "passwd").read_text(), (etc / "group").read_text()) == before
