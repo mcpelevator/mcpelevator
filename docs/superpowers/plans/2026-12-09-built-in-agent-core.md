@@ -880,7 +880,7 @@ def test_preauthorized_set_defers_everything_else(client, admin):
 **Interfaces:**
 - Produces:
   - `def will_be_secret(stored: dict[str, str], incoming: dict[str, str], secret: set[str] | None, *, required: set[str] = frozenset(), credential_headers: bool = False) -> set[str]`. Returns the keys of `incoming` that will be stored sealed: those in `secret`, or, when `secret is None`, those already sealed in `stored`, plus the keys of `incoming` in `required` (the server's declared bindings, which the update path always seals: `service.py`'s `if server.required_env:` branch, ~L2618). That branch must call `will_be_secret(env_before, incoming_env, secret, required=set(server.required_env))` in place of its inline union, so it and the approval can't disagree. With `credential_headers=True` it adds keys whose lowercase name is in `registry.portable._CREDENTIAL_HEADERS` (move that set into `sealed.py` as `CREDENTIAL_HEADERS` and import it back into `portable.py`). `resolve` must call `will_be_secret(stored, incoming, secret)` for its `is_secret` decision, so the approval mask and the save can't disagree.
-  - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None, required: set[str] = frozenset()) -> dict`. `stored_env` and `required` are the target server's stored `env` and `required_env` (empty for a new server). Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, set(secret_env) if "secret_env" in container else None, required=required, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools get only the credential-header and write-only sealing below.
+  - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None, required: set[str] = frozenset()) -> dict`. `stored_env` and `required` are the target server's stored `env` and `required_env` (empty for a new server). Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, None if container.get("secret_env") is None else set(container["secret_env"]), required=required, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools get only the credential-header and write-only sealing below.
   - Credential headers in any shape: for every tool, at any depth, each value in a mapping under an `env` or `headers` key whose key's lowercase name is in `CREDENTIAL_HEADERS`, and that is not already `HIDDEN` or sealed, is sealed too. This covers the credentials an `import_servers` entry carries as `headers` (wrapped, bare and `mcpelevator.servers` shapes) and an `install_from_*` or `import_server_definition` `env`, which the import stores as plain `env` with no `secret_env`. The approval hides more than the save seals there, never less.
   - `WRITE_ONLY_ARG_FIELDS = frozenset({"oidc_client_secret", "oauth_client_secret"})`: the write-only credential fields outside `env` (`SettingsUpdate.oidc_client_secret`, `ServerCreate`/`ServerUpdate.oauth_client_secret`). `seal_call_args` also seals, for every tool and at any depth, each value under one of these keys that is not `""` or `HIDDEN`, so an `update_settings` Approval never holds a usable OIDC client secret. `open_for_execution` unseals them too.
   - `def display_args(args: dict) -> dict`. Returns a deep copy with every sealed string replaced by `HIDDEN`, for the chat card, the run view and the stream.
@@ -934,6 +934,13 @@ def test_imported_credential_headers_are_sealed_in_the_approval(args):
     assert "opaque-value" not in json.dumps(a) and "opaque-value" not in json.dumps(display_args(a))
     assert "opaque-value" in json.dumps(open_for_execution(a))
 
+@pytest.mark.parametrize("secret_env,sealed_notes", [(None, True), ([], False)])
+def test_null_secret_env_means_omitted_and_empty_list_means_none(secret_env, sealed_notes):
+    # null keeps each key's current secrecy (ServerUpdate.secret_env), [] makes none secret
+    changes = {"env": {"NOTES": "replacement"}, "secret_env": secret_env}
+    a = seal_call_args("update_server", {"server_id": "s", "changes": changes}, {"NOTES": seal("old")})
+    assert is_sealed(a["changes"]["env"]["NOTES"]) is sealed_notes
+
 def test_credential_header_is_hidden_in_the_approval_even_if_not_secret():
     a = seal_call_args("update_server", {"server_id": "s", "changes": {"env": {"Authorization": "Bearer x"}}}, {})
     assert is_sealed(a["changes"]["env"]["Authorization"])
@@ -975,7 +982,7 @@ def test_hidden_passthrough_is_untouched():
     - Encoded payloads, by shape too: every value under a key ending in `_base64` (`export_server_mcpb`'s `content_base64`, a zipped manifest whose plain env values no walk or `debug.scrub` can see) is replaced by `WITHHELD`, and the mapping gains `"note": "withheld: this run masks server details from a remote model"`. The bundle stays downloadable from the UI.
     - Anything else passes through `debug.scrub` only.
   - `def apply_plain_values(tool: str, args: dict, exposure: Exposure) -> dict`. With `plain_values == "secret_only"`, for `create_server`/`update_server`, it sets the container's `secret_env` to every key in its `env`. Scripts and commands are unchanged. With `allow` it returns `args` unchanged.
-  - `def plain_values_refusal(tool: str, args: dict, exposure: Exposure) -> str | None`. Under `secret_only`, every other `writes_launch_config` tool that can carry an env value and has no `secret_env` to set gets a refusal when its arguments carry one: `install_from_catalog`/`install_from_repository` with a non-empty `env`, `import_server_definition` with a non-empty definition `env`, and `import_servers` with any entry's `env` or `headers` non-empty, in both shapes `service.import_mcp_servers` accepts (a wrapped `{"mcpServers": {...}}` map or a bare map of servers) and in an `mcpelevator.servers` document's `servers` list. A remote entry carries its auth as `headers`, which the import stores as `env` with no `secret_env`. The text is `"this profile stores values only as secrets: use get_catalog_server or get_repository_draft, then create_server"`. Otherwise `None`. `clone_server` copies stored values the agent didn't write, and `commit_blueprint` is already refused (Task 10). `PLAIN_VALUE_RULES: dict[str, Literal["rewrite", "refuse", "none"]]` names the handling of every `writes_launch_config` tool, and a test fails when one is missing.
+  - `def plain_values_refusal(tool: str, args: dict, exposure: Exposure) -> str | None`. Under `secret_only`, every other `writes_launch_config` tool that can carry an env value and has no `secret_env` to set gets a refusal when its arguments carry one: `install_from_catalog`/`install_from_repository` with a non-empty `env`, `import_server_definition` with a non-empty definition `env`, and `import_servers` with any entry's `env` or `headers` non-empty, in both shapes `service.import_mcp_servers` accepts (a wrapped `{"mcpServers": {...}}` map or a bare map of servers) and in an `mcpelevator.servers` document's `servers` list. A remote entry carries its auth as `headers`, which the import stores as `env` with no `secret_env`. The text is `"this profile stores values only as secrets: use get_catalog_server or get_repository_draft, then create_server"`. `create_server`/`update_server` are refused too when their `args` embed an env value as a docker flag (`-e NAME=value`, `--env NAME=value`, `-eNAME=value`, `-e=NAME=value`, `--env=NAME=value`): `service.normalize_docker` moves those into `env` at save time, after the `secret_env` rewrite, so the value would be stored plain. A `-e NAME` without a value (a host passthrough) is allowed. The text is `"this profile stores values only as secrets: put the value in env, not in a -e flag"`. Refusing on the token shape over-refuses an identical-looking container argument; that is the safe direction. Otherwise `None`. `clone_server` copies stored values the agent didn't write, and `commit_blueprint` is already refused (Task 10). `PLAIN_VALUE_RULES: dict[str, Literal["rewrite", "refuse", "none"]]` names the handling of every `writes_launch_config` tool, and a test fails when one is missing.
   - `def scrub_messages(messages: list[ModelMessage]) -> list[ModelMessage]`. Applies `debug.scrub` to every text part, tool-call argument string value and tool-return string, for storage and streaming.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1036,6 +1043,15 @@ def test_secret_only_marks_every_env_key_secret():
     assert set(args["changes"]["secret_env"]) == {"A", "B"} and args["changes"]["setup_script"] == "echo"
 ```
 
+def test_secret_only_allows_a_valueless_docker_passthrough():
+    args = {"spec": {"name": "d", "runner": "command", "command": "docker", "args": ["run", "-e", "NOTES", "img"], "env": {}}}
+    assert exposure.plain_values_refusal("create_server", args, Exposure(plain_values="secret_only", ...)) is None
+
+def test_secret_only_never_stores_a_docker_flag_value_plain(client, secret_only_profile_allowing_create_server):
+    scripted(call("create_server", {"spec": {"name": "d", "runner": "command", "command": "docker", "args": ["run", "-e", "NOTES=opaque-value", "img"], "env": {}}}), text("ok"))
+    run = wait_status(start(...).id, "succeeded")
+    assert server_by_name("d") is None and "opaque-value" not in run_row(run.id).history
+
 def test_every_launch_config_writer_has_a_plain_value_rule():
     assert {n for n, t in tools.TOOLS.items() if t.writes_launch_config} == set(exposure.PLAIN_VALUE_RULES)
 
@@ -1045,6 +1061,9 @@ def test_every_launch_config_writer_has_a_plain_value_rule():
     ("import_servers", {"config": {"mcpServers": {"a": {"command": "x", "env": {"K": "v"}}}}}),
     ("import_servers", {"config": {"r": {"url": "https://u.example/mcp", "headers": {"Authorization": "Bearer v"}}}}),  # bare map, headers only
     ("import_servers", {"config": {"mcpServers": {"r": {"url": "https://u.example/mcp", "headers": {"X-Notes": "v"}}}}}),
+    ("create_server", {"spec": {"name": "d", "runner": "command", "command": "docker", "args": ["run", "-e", "NOTES=opaque-value", "img"], "env": {}}}),
+    ("update_server", {"server_id": "s", "changes": {"args": ["run", "--env=NOTES=opaque-value", "img"]}}),
+    ("update_server", {"server_id": "s", "changes": {"args": ["run", "-eNOTES=opaque-value", "img"]}}),
 ])
 def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
     assert exposure.plain_values_refusal(tool, args, Exposure(plain_values="secret_only", ...))
