@@ -816,6 +816,7 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
     - `run_id: str`, `user_id: str | None`
     - `approved: Callable[[str], dict | None]`: the tool_call_id → the approved Approval row's args (sealed), or `None`.
     - `reveal: Callable[[str, str, Any], Awaitable[None]]`: `(tool_call_id, tool_name, payload)` → publish a credential event.
+    - `mask_values: dict[str, set[str]] = field(default_factory=dict)`: per server id, every secret value this run must hide in that server's results (Task 12). The gate adds the emitting unit's `ServerUnit.secret_values` around each `get_server_logs`, `run_server_diagnostics` and `server_health` call.
   - `def control_toolset(app, credential: str) -> MCPToolset`. Points at `http://127.0.0.1/api/mcp` with `http_client=httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers={identity.HEADER: credential}, timeout=120)`.
   - `def build(snapshot: RunSnapshot, inner: AbstractToolset, hooks: RunHooks, *, preauthorized: frozenset[str] | None = None) -> AbstractToolset`. Returns `CallGate(ApprovalRequiredToolset(FilteredToolset(inner, filter_func), approval_required_func=…), …)`:
     - `filter_func(ctx, tool_def)` → `offered(...)`.
@@ -1016,6 +1017,7 @@ def test_hidden_passthrough_is_untouched():
 
 **Files:**
 - Create: `backend/app/agent/exposure.py`
+- Modify: `backend/app/supervisor/unit.py`. Add a read-only `ServerUnit.secret_values -> tuple[str, ...]` property over the existing `_secret_values` (the plaintext this activation was launched with, captured at construction).
 - Test: `backend/tests/test_agent_exposure.py`
 
 **Interfaces:**
@@ -1032,7 +1034,7 @@ def test_hidden_passthrough_is_untouched():
     A deleted profile counts as unchanged (snapshot values); a deleted provider counts as `remote`. A later change can tighten a running or paused run but never loosen it: `effective` writes its result back into `snapshot.exposure`, so the snapshot is a ratchet holding the strictest exposure the run has seen. A profile tightened and then restored still resolves to the tightened value for that run. The supervisor stores `snapshot` with every history write (each checkpoint, `_pause`, and every exit, Task 13), so the ratchet survives a pause, a resume and a restart. The gate (`offered`'s credential rule, `apply_plain_values`), the masking processor and `_pause` all call `effective(snapshot)`, never `snapshot.exposure` directly.
   - `def masking_processor(snapshot: RunSnapshot, provider_id: str) -> Callable[[RunContext, list[ModelMessage]], list[ModelMessage]]`. Used as `ProcessHistory(...)` on the run's Agent. Before every request it calls `effective(snapshot)`. When the effective locality is `remote` and the effective masking is `"masked"`, it replaces each `ToolReturnPart.content` with `mask_result(part.tool_name, part.content, args_of(part.tool_call_id))`. Already-masked content is idempotent.
   - `def mask_result(tool: str, content: Any, call_args: dict) -> Any`:
-    - For `get_server_logs`, `run_server_diagnostics` and `server_health`: never line by line. `sealed.hide_values` matches a whole value against its input bytes, so a value containing a newline would survive in two halves. Each list of lines in the result is joined with `"\n"` into one byte stream, masked once with `sealed.hide_values(raw, values, open_start=True, open_end=True)` (a tail may have cut a value at its head, and the log goes on past its end, so a 4+ byte fragment at either edge is hidden too), and split back into lines. Every string field is masked whole the same way. Then `debug.scrub`. The secret values are read with `runners.build_spec(server).env[k]` for `k in sealed.secret_keys(server.env)`; `build_spec` stays the decrypt site.
+    - For `get_server_logs`, `run_server_diagnostics` and `server_health`: never line by line. `sealed.hide_values` matches a whole value against its input bytes, so a value containing a newline would survive in two halves. Each list of lines in the result is joined with `"\n"` into one byte stream, masked once with `sealed.hide_values(raw, values, open_start=True, open_end=True)` (a tail may have cut a value at its head, and the log goes on past its end, so a 4+ byte fragment at either edge is hidden too), and split back into lines. Every string field is masked whole the same way. Then `debug.scrub`. The values to hide are the union of three sets, because the logs belong to an activation and the database holds desired state, and they can disagree: a secret rotated before reconciliation leaves `get_server_logs` returning the old unit's output while the row already holds the new value. (1) The stored values: `runners.build_spec(server).env[k]` for `k in sealed.secret_keys(server.env)` (`build_spec` stays the decrypt site). (2) The emitting activation's: `ServerUnit.secret_values` of `app.state.supervisor.unit(server_id)`. (3) Every value this run has already masked for that server. The gate reads (2) right before and right after it executes a log-shaped tool, so the unit whose `logs` the tool read is covered even if reconciliation replaces it mid-call, and keeps the union in `RunHooks.mask_values: dict[str, set[str]]` (memory only, keyed by server id, never stored or logged). `record_result` and the masking processor use that set for every later result about the same server in the run. A restart loses the set, but every result was already masked when recorded.
     - For every tool, by shape rather than by name: walk the result, and in every mapping that has an `env` mapping beside any of `id`, `runner` or `command` (a server detail, as `get_server`, `wait_for_server`, `list_servers` and every server write's response return it; a `registry.portable.PortableServer` entry in an `export_servers` document, which deliberately has no `id`; an `mcpServers` entry), each `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept. A name list would miss `wait_for_server` and every write that echoes the detail. Masking a mapping that only looks like a server costs nothing; missing one leaks a value.
     - Encoded payloads, by shape too: every value under a key ending in `_base64` (`export_server_mcpb`'s `content_base64`, a zipped manifest whose plain env values no walk or `debug.scrub` can see) is replaced by `WITHHELD`, and the mapping gains `"note": "withheld: this run masks server details from a remote model"`. The bundle stays downloadable from the UI.
     - Anything else passes through `debug.scrub` only.
@@ -1043,6 +1045,14 @@ def test_hidden_passthrough_is_untouched():
 - [ ] **Step 1: Write the failing tests**
 
 ```python
+def test_masked_remote_hides_the_old_activations_secret_after_a_rotation(client, remote_masked_profile, running_server_with_secret("OLD-OPAQUE-1"), hold_reconcile):
+    # the running unit printed the old value; the row is rotated but the unit not yet replaced
+    emit_log(running_server_with_secret, "using OLD-OPAQUE-1 now")
+    client.patch(f"/api/servers/{running_server_with_secret}", json={"env": {"NOTES": "NEW-OPAQUE-2"}, "secret_env": ["NOTES"]}, headers=ADMIN)
+    scripted(call("get_server_logs", {"server_id": running_server_with_secret}), text("ok"))
+    run = wait_status(start(remote_masked_profile).id, "succeeded")
+    assert "OLD-OPAQUE-1" not in run_row(run.id).history and "OLD-OPAQUE-1" not in json.dumps(provider_requests())
+
 def test_masked_remote_masks_a_multiline_secret_across_log_lines(server_with_secret_value("FIRST-HALF\nSECOND-HALF")):
     snap = snapshot(masking="masked", locality="remote")
     msgs = [tool_return("get_server_logs", {"lines": ["a FIRST-HALF", "SECOND-HALF b"]}, args={"server_id": server_with_secret_value})]
