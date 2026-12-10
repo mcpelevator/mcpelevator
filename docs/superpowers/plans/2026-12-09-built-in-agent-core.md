@@ -881,10 +881,11 @@ def test_preauthorized_set_defers_everything_else(client, admin):
 - Produces:
   - `def will_be_secret(stored: dict[str, str], incoming: dict[str, str], secret: set[str] | None, *, required: set[str] = frozenset(), credential_headers: bool = False) -> set[str]`. Returns the keys of `incoming` that will be stored sealed: those in `secret`, or, when `secret is None`, those already sealed in `stored`, plus the keys of `incoming` in `required` (the server's declared bindings, which the update path always seals: `service.py`'s `if server.required_env:` branch, ~L2618). That branch must call `will_be_secret(env_before, incoming_env, secret, required=set(server.required_env))` in place of its inline union, so it and the approval can't disagree. With `credential_headers=True` it adds keys whose lowercase name is in `registry.portable._CREDENTIAL_HEADERS` (move that set into `sealed.py` as `CREDENTIAL_HEADERS` and import it back into `portable.py`). `resolve` must call `will_be_secret(stored, incoming, secret)` for its `is_secret` decision, so the approval mask and the save can't disagree.
   - `def seal_call_args(tool: str, args: dict, stored_env: dict[str, str] | None, required: set[str] = frozenset()) -> dict`. `stored_env` and `required` are the target server's stored `env` and `required_env` (empty for a new server). Returns a deep copy where, for `create_server` (`args["spec"]`), `update_server` (`args["changes"]`) and `clone_server`'s env overrides if it has any, each `env` value whose key is in `will_be_secret(stored_env or {}, env, None if container.get("secret_env") is None else set(container["secret_env"]), required=required, credential_headers=True)` and that is not already `HIDDEN` or sealed is replaced by `seal(value)`. Other tools get only the credential-header and write-only sealing below.
+  - Docker env flags in `args`: for `create_server`/`update_server`, every `args` token that carries an env assignment in one of the shapes `service.normalize_docker` captures (`-e`/`--env` followed by `NAME=value`, which seals the following token; `-eNAME=value`, `-e=NAME=value`, `--env=NAME=value`, which seal the token itself) is replaced by `seal(token)` when `NAME` is in the same `will_be_secret(...)` set, computed over the call's `env` keys plus the flag names. The whole token is sealed and restored byte for byte, so nothing is rewritten and the runner's own parsing is untouched; on a non-docker runner a lookalike container argument is merely hidden until execution. `normalize_docker` moves these into `env` before `sealed.resolve`, so with `secret_env` naming them the save seals them, and the record must not hold them in the clear either.
   - Credential headers in any shape: for every tool, at any depth, each value in a mapping under an `env` or `headers` key whose key's lowercase name is in `CREDENTIAL_HEADERS`, and that is not already `HIDDEN` or sealed, is sealed too. This covers the credentials an `import_servers` entry carries as `headers` (wrapped, bare and `mcpelevator.servers` shapes) and an `install_from_*` or `import_server_definition` `env`, which the import stores as plain `env` with no `secret_env`. The approval hides more than the save seals there, never less.
   - `WRITE_ONLY_ARG_FIELDS = frozenset({"oidc_client_secret", "oauth_client_secret"})`: the write-only credential fields outside `env` (`SettingsUpdate.oidc_client_secret`, `ServerCreate`/`ServerUpdate.oauth_client_secret`). `seal_call_args` also seals, for every tool and at any depth, each value under one of these keys that is not `""` or `HIDDEN`, so an `update_settings` Approval never holds a usable OIDC client secret. `open_for_execution` unseals them too.
   - `def display_args(args: dict) -> dict`. Returns a deep copy with every sealed string replaced by `HIDDEN`, for the chat card, the run view and the stream.
-  - `def open_for_execution(args: dict) -> dict`. Returns a deep copy with every sealed string value under an `env` or `headers` mapping or a `WRITE_ONLY_ARG_FIELDS` key unsealed, at any depth. Its docstring states that only `agent.gate.CallGate` may call it.
+  - `def open_for_execution(args: dict) -> dict`. Returns a deep copy with every sealed string value under an `env` or `headers` mapping or a `WRITE_ONLY_ARG_FIELDS` key unsealed, at any depth, and every sealed token in a `create_server`/`update_server` container's `args` list. Its docstring states that only `agent.gate.CallGate` may call it.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -940,6 +941,16 @@ def test_null_secret_env_means_omitted_and_empty_list_means_none(secret_env, sea
     changes = {"env": {"NOTES": "replacement"}, "secret_env": secret_env}
     a = seal_call_args("update_server", {"server_id": "s", "changes": changes}, {"NOTES": seal("old")})
     assert is_sealed(a["changes"]["env"]["NOTES"]) is sealed_notes
+
+@pytest.mark.parametrize("flag", [["-e", "NOTES=opaque-value"], ["--env=NOTES=opaque-value"], ["-eNOTES=opaque-value"]])
+def test_an_explicitly_secret_docker_flag_value_is_sealed(flag):
+    args = ["run", *flag, "img"]
+    spec = {"name": "d", "runner": "docker", "command": "docker", "args": args, "env": {}, "secret_env": ["NOTES"]}
+    a = seal_call_args("create_server", {"spec": spec}, None)
+    assert "opaque-value" not in json.dumps(a) and "opaque-value" not in json.dumps(display_args(a))
+    assert open_for_execution(a)["spec"]["args"] == args
+    plain = seal_call_args("create_server", {"spec": {**spec, "secret_env": []}}, None)
+    assert plain["spec"]["args"] == args  # not secret: left as written
 
 def test_credential_header_is_hidden_in_the_approval_even_if_not_secret():
     a = seal_call_args("update_server", {"server_id": "s", "changes": {"env": {"Authorization": "Bearer x"}}}, {})
