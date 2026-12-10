@@ -700,6 +700,7 @@ def test_import_then_enable_is_gated_at_the_import():
   - `@contextmanager def live(run_id, user_id) -> Iterator[str]`. Issues the token and revokes it on exit, including on cancel.
   - `def live_tokens() -> tuple[str, ...]`: the tokens alive now, for `debug.scrub`.
 - `debug.fingerprint`: `HEADER` gets its own case beside `x-mcpe-internal`, returning `"<live run>"` or `"<not a live run>"`, never the value. The header's name matches none of `_SECRET_WORDS`, so without this case debug tracing logs it verbatim. `debug.scrub` also replaces every `identity.live_tokens()` value with `"<agent run credential>"`, so a library's own TRACE line that prints a raw header list can't leak one either. Import `identity` inside the functions, as `fingerprint` already does for `INTERNAL_SECRET`.
+- `debug.TraceMiddleware`: a request carrying a live run credential (`identity.lookup(Request(scope))`) is traced without its request body. The entry keeps method, path, query, peer, fingerprinted headers, status and timing, and records `"body": "<agent run: not traced>"`. Both hops of a run's tool call carry the header (`/api/mcp`, then the control tool's in-process `/api` call), and either body can hold a value that is secret only once the save seals it: an approved argument `sealed.open_for_execution` just unsealed (Task 11), or a model-written value under `secret_env` or under a key already sealed on the server. `debug.scrub` matches names, not values, so it can't recognize these.
 - `principal.credential_principal`: as its first check, `if (run := identity.lookup(request)) is not None:` return the run's principal:
   - `user_id is None` → `Principal(user_id=None, name="agent run", role=ROLE_ADMIN, local_runners=True)`.
   - Otherwise the current `User`'s principal (`_effective_local_runners`), or `None` if the user is gone or inactive.
@@ -756,6 +757,15 @@ def test_debug_tracing_never_logs_the_run_credential(debug_client, member, capfd
         mcp_call(debug_client, "list_servers", headers={identity.HEADER: tok})  # TraceMiddleware on both hops
         trace = debug_client.get("/api/debug", headers=ADMIN).text
     assert tok not in capfd.readouterr().err and tok not in trace
+
+def test_debug_tracing_never_logs_a_run_calls_body(debug_client, member, capfd):
+    spec = {"name": "x", "runner": "remote", "command": "https://u.example/mcp", "env": {"NOTES": "opaque-value-012345"}, "secret_env": ["NOTES"]}
+    with identity.live("r1", member.id) as tok:
+        mcp_call(debug_client, "create_server", {"spec": spec}, headers={identity.HEADER: tok})
+        trace = debug_client.get("/api/debug", headers=ADMIN).text
+    err = capfd.readouterr().err
+    assert "opaque-value-012345" not in err and "opaque-value-012345" not in trace
+    assert "/api/mcp" in trace and "/api/servers" in trace  # both hops still traced, bodies left out
 
 def test_a_run_cannot_enable_enforcement_without_a_durable_admin_login(client):
     # enforcement off, no admin token exists: the run resolves as admin, but only for authorization
