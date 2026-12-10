@@ -52,6 +52,8 @@ def test_vault_runs_as_the_child_user_when_servers_do(tmp_path):
     log = tmp_path / "log"
     for name, body in {
         "chown": f'echo "chown $*" >> {log}',
+        # The UID already has a passwd entry here, so /etc is left alone.
+        "getent": "exit 0",
         # Record the drop, then run what follows "--" as the real setpriv would.
         "setpriv": f'echo "setpriv $*" >> {log}; while [ "$1" != -- ]; do shift; done; shift; exec "$@"',
         "dbus-daemon": "echo unix:path=/synthetic-session",

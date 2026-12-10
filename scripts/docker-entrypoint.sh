@@ -40,6 +40,22 @@ if [ -n "${MCPE_APT_PACKAGES:-}" ]; then
     fi
 fi
 
+# MCPE_CHILD_UID needs a passwd entry: dbus-daemon (and ssh, git) refuse a UID without
+# one, and the image only has the stock system users. Numeric ids only; the app rejects
+# anything else at boot.
+if [ -n "${MCPE_CHILD_UID:-}" ]; then
+    child_gid=${MCPE_CHILD_GID:-$MCPE_CHILD_UID}
+    case "$MCPE_CHILD_UID$child_gid" in
+        *[!0-9]*) ;;
+        *)
+            getent group "$child_gid" > /dev/null || echo "mcpe-child:x:$child_gid:" >> /etc/group
+            getent passwd "$MCPE_CHILD_UID" > /dev/null || echo \
+                "mcpe-child:x:$MCPE_CHILD_UID:$child_gid::${MCPE_DATA_DIR:-/data}/home:/usr/sbin/nologin" \
+                >> /etc/passwd
+            ;;
+    esac
+fi
+
 # A standard container has no login session to unlock Secret Service. Share one
 # Unix session bus with setup and serving processes; keep the keyring on /data.
 # shellcheck disable=SC2086  # $drop below is empty or a word-split setpriv prefix
