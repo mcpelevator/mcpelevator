@@ -526,6 +526,8 @@ The scripted-ping provider fixture serves an OpenAI Chat Completions response co
   - A change is listed when the catalog's current resolution differs from `catalog_base_url`/`catalog_wire` (what was copied), not from the row.
   - `would_default_local` is `default_locality(catalog_value) == "local"` for a `base_url` change.
   - Accepting sets that one field and its `catalog_*` twin. It never touches `locality`.
+  - A `wire` entry also carries `"auth_style": {"ours", "catalog"}` (the catalog side is the new resolution's `auth_style`), and accepting it sets `auth_style` too, since the credential header follows the wire (`anthropic_messages` takes `x-api-key`). Accepting a wire without it would send the old header to an endpoint that rejects it. An admin who wants another style PATCHes `auth_style` afterwards.
+  - The accept path enforces every rule the write path does: it is a write, not a shortcut around validation.
   - Debug tracing never sees a provider's credentials. `debug.TraceMiddleware` traces `/api` request bodies as the app reads them, before the router seals them, and `debug.scrub` only recognizes secret-looking names, so a secret header under an innocuous name (`X-Client`) would reach stderr and the trace ring. Widen `debug._PRIVATE_CONTROLLER`'s structural exclusion, renamed `_UNTRACED`, to also match `^/api/agent/providers(?:/[^/]+)?$` and `^/api/agent/test$`: those requests are not traced at all, like the plugin controller today.
 
 - [ ] **Step 1: Write the failing tests**
@@ -564,6 +566,16 @@ def test_catalog_change_needs_accept_and_keeps_locality(admin_client, catalog_wi
     p = admin_client.post(f"/api/agent/providers/{p['id']}/catalog-changes/accept", json={"field": "base_url"}).json()
     assert (p["base_url"], p["locality"]) == ("http://10.0.0.9/v1", "remote")
     assert admin_client.get(f"/api/agent/providers/{p['id']}/catalog-changes").json() == []
+
+def test_accepting_a_wire_change_takes_its_auth_style(admin_client, catalog_with):
+    catalog_with(api="https://zen.example/v1", npm="@ai-sdk/openai-compatible")
+    p = admin_client.post("/api/agent/providers", json=FROM_CATALOG).json()
+    assert p["auth_style"] == "bearer"
+    catalog_with(api="https://zen.example/v1", npm="@ai-sdk/anthropic")
+    [ch] = admin_client.get(f"/api/agent/providers/{p['id']}/catalog-changes").json()
+    assert ch["field"] == "wire" and ch["auth_style"] == {"ours": "bearer", "catalog": "x-api-key"}
+    p = admin_client.post(f"/api/agent/providers/{p['id']}/catalog-changes/accept", json={"field": "wire"}).json()
+    assert (p["wire"], p["auth_style"]) == ("anthropic_messages", "x-api-key")
 
 def test_test_route_passes_the_override_auth_style(admin_client, monkeypatch):
     seen = {}
@@ -1649,8 +1661,8 @@ def test_a_member_cannot_answer_someone_elses_approval(client, ...):
   | --- | --- |
   | `GET /api/agent/profiles` | Admins see all. Others see `visibility == "users"` only, and only when `switches.refusal` is `None`; else `[]`. Member output omits `system_prompt` and `extra_body`. |
   | `POST`, `PATCH`, `DELETE /api/agent/profiles[/{id}]` | Admin only. See the validation rules below. |
-  | `GET /api/agent/profiles/{id}/catalog-changes` | Same contract as providers, for `model_base_url`/`model_wire`. |
-  | `POST /api/agent/profiles/{id}/catalog-changes/accept` | Same contract as providers. |
+  | `GET /api/agent/profiles/{id}/catalog-changes` | Same contract as providers, for `model_base_url`/`model_wire`; a `model_wire` entry carries `"auth_style": {"ours", "catalog"}`. |
+  | `POST /api/agent/profiles/{id}/catalog-changes/accept` | Same contract as providers. Body `{"field", "confirm_override_host"?}`. Accepting `model_wire` also sets `model_auth_style` and `catalog_model_auth_style` from the new resolution, so the three override fields still travel together. Accepting a `model_base_url` whose host differs from the provider's needs `"confirm_override_host": true`, else the same 409 as a write. |
 
   Profile validation:
   - Names in `allow`/`deny`/`confirm_add`/`confirm_skip` must be in `tools.TOOLS` (422 naming the unknown ones).
@@ -1687,6 +1699,27 @@ def test_override_host_needs_confirmation(admin_client, catalog_with_override_ho
     r = admin_client.post("/api/agent/profiles", json=PROFILE | {"model": "claude-x"})
     assert r.status_code == 409 and "would be sent there" in r.json()["detail"]
     assert admin_client.post("/api/agent/profiles", json=PROFILE | {"model": "claude-x", "confirm_override_host": True}).status_code == 201
+
+def test_accepting_a_model_wire_change_updates_its_auth_style(admin_client, catalog_with_model_override):
+    catalog_with_model_override(model="claude-x", wire="openai_chat", base_url="https://zen.example/v1")
+    prof = admin_client.post("/api/agent/profiles", json=PROFILE | {"model": "claude-x"}).json()
+    catalog_with_model_override(model="claude-x", wire="anthropic_messages", base_url="https://zen.example/v1")
+    [ch] = admin_client.get(f"/api/agent/profiles/{prof['id']}/catalog-changes").json()
+    assert ch["auth_style"] == {"ours": "bearer", "catalog": "x-api-key"}
+    admin_client.post(f"/api/agent/profiles/{prof['id']}/catalog-changes/accept", json={"field": "model_wire"})
+    row = get_profile_row(prof["id"])
+    assert (row.model_wire, row.model_auth_style, row.catalog_model_auth_style) == ("anthropic_messages", "x-api-key", "x-api-key")
+    assert snapshot.from_profile(row, get_provider_row(row.provider_id)).auth_style == "x-api-key"
+
+def test_accepting_an_override_host_change_needs_confirmation(admin_client, catalog_with_model_override):
+    catalog_with_model_override(model="claude-x", wire="anthropic_messages", base_url="https://provider.example/anthropic/v1")
+    prof = admin_client.post("/api/agent/profiles", json=PROFILE | {"model": "claude-x"}).json()
+    catalog_with_model_override(model="claude-x", wire="anthropic_messages", base_url="https://elsewhere.example/v1")
+    r = admin_client.post(f"/api/agent/profiles/{prof['id']}/catalog-changes/accept", json={"field": "model_base_url"})
+    assert r.status_code == 409 and "would be sent there" in r.json()["detail"]
+    assert get_profile_row(prof["id"]).model_base_url == "https://provider.example/anthropic/v1"
+    r = admin_client.post(f"/api/agent/profiles/{prof['id']}/catalog-changes/accept", json={"field": "model_base_url", "confirm_override_host": True})
+    assert r.status_code == 200 and get_profile_row(prof["id"]).model_base_url == "https://elsewhere.example/v1"
 
 def test_unknown_tool_name_in_policy_is_refused(admin_client):
     r = admin_client.post("/api/agent/profiles", json=PROFILE | {"allow": ["rm_rf"]})
