@@ -1242,9 +1242,9 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
 
       It creates the row with `status="running"`, `snapshot=from_profile(...)`, and `title=prompt[:80]`. It spawns `self._task(run_id, prompt=prompt)` and returns the row.
     - `async def send(self, run_id, principal, prompt) -> AgentRun`. Continues a finished chat run (status `succeeded`/`failed`/`cancelled`/`stopped_by_limit`/`timed_out`) with the stored history. 409 if it is `running` or `awaiting_approval`; 429 when no execution slot is free.
-    - `async def cancel(self, run_id, principal) -> None`, in order: (1) the paused-run branch below; when it cancelled, done. (2) Otherwise, when `self._executing.get(run_id)` holds a task (the one execution that claimed the run: `start`, `send` or a `resume` after its claim registers its task there and removes it in a `finally`), cancel it and await it; its `CancelledError` exit writes `cancelled` with the conditional `UPDATE agentrun SET status='cancelled', … WHERE id=:run_id AND status='running'`, so a run that finished just before can't be overwritten. (3) Otherwise the run is finished: nothing changes and the call raises 409 `"this run is not running"`. A paused run: `async def _cancel_paused(self, run_id) -> bool` (True when it cancelled), in one transaction: the conditional `UPDATE agentrun SET status='cancelled', deferred=NULL, finished_at=:now WHERE id=:run_id AND status='awaiting_approval'`; only when its rowcount is 1 does the same transaction also run `UPDATE agentapproval SET status='cancelled', reason='run cancelled' WHERE run_id=:run_id AND status='pending'` and append the cancelled batch's replies to `history` (below). When the rowcount is 0 (a resume claimed the run first, or it was never paused), the transaction changes nothing and `cancel` goes on to step (2), so a run that resumed in between is cancelled as a running run and a finished run reaches step (3). When it is 1, a resume waiting for a slot loses its claim, and no pending approval outlives the pause it belonged to, so a later `send` → pause → answer is never held back by an old batch (Task 14 counts the run's pending approvals). The appended replies are one `ModelRequest` holding, for each call in the cancelled batch, `ToolReturnPart(tool_name, "not run: the run was cancelled", tool_call_id)`, so the stored history ends with every call answered and a later `send` can add a user prompt to it. Answering a cancelled approval is 409 `"this approval was already answered"`.
+    - `async def cancel(self, run_id, principal) -> None`, in order: (1) the paused-run branch below; when it cancelled, done. (2) Otherwise, when `self._executing.get(run_id)` holds a task (the one execution that claimed the run: `start`, `send` or a `resume` after its claim registers its task there and removes it in a `finally`), cancel it and await it; its `CancelledError` exit writes `cancelled` with the conditional `UPDATE agentrun SET status='cancelled', … WHERE id=:run_id AND status='running'`, so a run that finished just before can't be overwritten. (3) Otherwise the run is finished: nothing changes and the call raises 409 `"this run is not running"`. A paused run: `async def _cancel_paused(self, run_id) -> bool` (True when it cancelled), in one transaction: the conditional `UPDATE agentrun SET status='cancelled', deferred=NULL, finished_at=:now WHERE id=:run_id AND status='awaiting_approval'`; only when its rowcount is 1 does the same transaction also run `UPDATE agentapproval SET status='cancelled', reason='run cancelled' WHERE run_id=:run_id AND status='pending'` and append the cancelled batch's replies to `history` (below). When the rowcount is 0 (a resume claimed the run first, or it was never paused), the transaction changes nothing and `cancel` goes on to step (2), so a run that resumed in between is cancelled as a running run and a finished run reaches step (3). When it is 1, a resume waiting for a slot loses its claim, and no pending approval outlives the pause it belonged to, so a later `send` → pause → answer is never held back by an old batch (Task 14 counts the run's pending approvals). The appended replies are `close_open_calls(history, "not run: the run was cancelled")` (step 6): one `ModelRequest` holding, for each call in the cancelled batch, `ToolReturnPart(tool_name, "not run: the run was cancelled", tool_call_id)`, so the stored history ends with every call answered and a later `send` can add a user prompt to it. Answering a cancelled approval is 409 `"this approval was already answered"`.
     - `async def resume(self, run_id: str) -> None`. The sole owner of a paused run's claim; it builds the deferred results itself after claiming (Task 14).
-    - `def recover_on_boot(self) -> None`. `running` → `failed` with `"interrupted by restart"`; `awaiting_approval` is left alone.
+    - `def recover_on_boot(self) -> None`. `running` → `failed` with `"interrupted by restart"`, and its stored history (the last checkpoint) goes through `close_open_calls(history, "no result: the server restarted before this call returned; its effect is unknown")`; `awaiting_approval` is left alone.
     - `async def run_forever(self) -> None`. Every 60 s it expires approvals (Task 14) and deletes finished runs (and their approvals) older than `agent_run_retention_days`.
     - `async def shutdown(self) -> None`. Cancels tasks without changing their status, so the next boot's `recover_on_boot` marks them.
     - `events: RunEvents`
@@ -1266,9 +1266,10 @@ def test_secret_only_refuses_writers_that_cannot_seal(tool, args):
        - `gate.AgentStopped` → `cancelled` with its reason.
        - Anything else → `failed` with `providers.redact(provider, str(exc))[:500]` (Task 5).
        - Publish `status` each time. The history so far is stored on every exit path.
+       - On every exit except `succeeded` and the pause, the stored history first goes through `def close_open_calls(messages, text: str) -> messages`. It appends one `ModelRequest` holding `ToolReturnPart(tool_name, text, tool_call_id)` for each `ToolCallPart` that no later `ToolReturnPart` or `RetryPromptPart` answers (matched by `tool_call_id`), and returns the messages unchanged when every call is answered. A tool interrupted mid-call (Stop or the timeout during `wait_for_server`), and a call the usage limit refused, would otherwise leave a call with no reply, and the provider rejects the next `send` that adds a user prompt after it. The text is `"no result: the run was cancelled before this call returned; its effect is unknown"` (likewise `timed out`, `stopped at its usage limit`, `failed`), since an interrupted call may have done part of its work. The result is recorded through `record_result` like any other, so the transcript and the `tool_result` event show it.
        - Unsealing a provider key happens only inside `build_model`.
 
-- [ ] **Step 1: Write the failing tests.** Fixture factories such as `profile(max_steps=1)` are written as calls for brevity; make them pytest fixtures or factory functions. Monkeypatch `providers.build_model` to return a `FunctionModel`, with a fixture `scripted(*turns)`. Start runs through `app.state.agent` inside the `client` fixture via `client.portal.call(...)`, so runs live on the app's loop. Wait with a helper `wait_status(run_id, *statuses)` that polls the row with a bounded number of short sleeps, failing with the row's `error`.
+- [ ] **Step 1: Write the failing tests.** Fixture factories such as `profile(max_steps=1)` are written as calls for brevity; make them pytest fixtures or factory functions. Monkeypatch `providers.build_model` to return a `FunctionModel`, with a fixture `scripted(*turns)`. Start runs through `app.state.agent` inside the `client` fixture via `client.portal.call(...)`, so runs live on the app's loop. Wait with a helper `wait_status(run_id, *statuses)` that polls the row with a bounded number of short sleeps, failing with the row's `error`. `all_calls_answered(history_json) -> bool` is true when every `ToolCallPart` has a later `ToolReturnPart` or `RetryPromptPart` with its `tool_call_id`; `scripted` asserts it on every history it is sent, as a provider would reject it. The `slow_tool` fixture monkeypatches the control toolset's `wait_for_server` to set `slow_tool.started` (a `threading.Event`) and sleep 60 s, and the step-limit stop must also store a history that passes `all_calls_answered`.
 
 ```python
 def test_chat_run_calls_a_tool_and_succeeds(client, admin_profile):
@@ -1278,6 +1279,30 @@ def test_chat_run_calls_a_tool_and_succeeds(client, admin_profile):
     msgs = ModelMessagesTypeAdapter.validate_json(row.history)
     assert any(p.tool_name == "list_servers" for m in msgs for p in m.parts if hasattr(p, "tool_name"))
     assert row.requests == 2 and row.tool_calls == 1 and row.finished_at
+
+def test_stop_while_a_tool_runs_answers_the_call_so_the_conversation_continues(client, admin_profile, admin_principal, slow_tool):
+    scripted(call("wait_for_server", {"server_id": "s1"}), text("continued"))  # scripted() also asserts every call it is sent is answered
+    run = start(client, admin_profile, "wait for it")
+    slow_tool.started.wait(5)
+    client.portal.call(app.state.agent.cancel, run.id, admin_principal)
+    row = wait_status(run.id, "cancelled")
+    assert all_calls_answered(row.history) and "no result: the run was cancelled" in row.history
+    client.portal.call(app.state.agent.send, run.id, admin_principal, "carry on")
+    assert wait_status(run.id, "succeeded")
+
+def test_a_timeout_while_a_tool_runs_answers_the_call_so_the_conversation_continues(client, profile(timeout_s=1), admin_principal, slow_tool):
+    scripted(call("wait_for_server", {"server_id": "s1"}), text("continued"))
+    row = wait_status(start(...).id, "timed_out")
+    assert all_calls_answered(row.history) and "no result: the run timed out" in row.history
+    client.portal.call(app.state.agent.send, row.id, admin_principal, "carry on")
+    assert wait_status(row.id, "succeeded")
+
+def test_a_restart_mid_call_answers_the_call(client, admin_profile, slow_tool):
+    scripted(call("wait_for_server", {"server_id": "s1"}))
+    run = start(client, admin_profile, "wait for it"); slow_tool.started.wait(5)
+    client.portal.call(app.state.agent.shutdown); app.state.agent.recover_on_boot()
+    row = run_row(run.id)
+    assert row.status == "failed" and all_calls_answered(row.history)
 
 def test_step_limit_stops_the_run(client, profile(max_steps=1)):
     scripted(call("list_servers", {}), call("list_servers", {}), text("x"))
