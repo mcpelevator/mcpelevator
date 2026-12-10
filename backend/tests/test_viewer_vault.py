@@ -120,8 +120,15 @@ def test_child_uid_gets_a_passwd_entry_only_when_missing(tmp_path):
     ]
     assert (etc / "group").read_text() == "users:x:100:\nnogroup:x:65534:\n"  # 100 exists
 
+    boot("1000")  # a blank GID means the UID, and neither exists yet
+    assert (etc / "passwd").read_text().splitlines()[-1] == (
+        "mcpe-child:x:1000:1000::/data/home:/usr/sbin/nologin"
+    )
+    assert (etc / "group").read_text().splitlines()[-1] == "mcpe-child:x:1000:"
+
     before = ((etc / "passwd").read_text(), (etc / "group").read_text())
     boot("99", "100")  # a restart: both now exist
+    boot("1000")
     boot("65534")  # Debian's nobody, and its group
     boot("1x")  # not a number: the app refuses it at boot, /etc is left alone
     assert ((etc / "passwd").read_text(), (etc / "group").read_text()) == before
