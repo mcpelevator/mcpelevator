@@ -407,13 +407,14 @@ def test_placeholders_and_fill():
   - `def default_locality(base_url: str) -> Literal["local", "remote"]`. Returns `local` for a loopback, private (RFC 1918 / ULA), or link-local IP literal, for `localhost`, and for a host ending in `.local`. Everything else is `remote`.
   - `def http_client(provider: AgentProvider) -> httpx2.AsyncClient`:
     - `timeout=httpx2.Timeout(120, connect=10)` and `trust_env=True` (the container's proxy).
-    - Unsealed extra headers. For `auth_style="api-key"`, an `api-key` header carrying the key.
+    - Unsealed extra headers.
+    - Authentication is chosen by `auth_style` alone, never by the wire: `AUTH_HEADERS = {"bearer": ("Authorization", "Bearer {key}"), "x-api-key": ("x-api-key", "{key}"), "api-key": ("api-key", "{key}"), "none": None}`. A request event hook deletes every `Authorization`, `x-api-key` and `api-key` header the SDK added, then sets the selected one, so the request carries exactly one credential header (or none), whatever the SDK's own default. The key comes from `_api_key(provider)`.
     - No caller headers, ever.
-  - `def build_model(provider: AgentProvider, model: str, *, wire: str | None = None, base_url: str | None = None) -> pydantic_ai.models.Model`. This and `redact` below are the only places a provider API key is unsealed, both in this module.
+  - `def build_model(provider: AgentProvider, model: str, *, wire: str | None = None, base_url: str | None = None) -> pydantic_ai.models.Model`. `def _api_key(provider) -> str` is the only place a provider API key is unsealed; `http_client` and `redact` call it. The SDKs never see the real key.
     - `openai_chat` → `OpenAIChatModel(model, provider=OpenAICompatibleProvider(base_url=…, api_key=…, http_client=…))`.
     - `openai_responses` → `OpenAIResponsesModel` with the same provider type.
     - `anthropic_messages` → `AnthropicModel(model, provider=AnthropicProvider(api_key=…, base_url=…, http_client=…))`.
-    - With `auth_style` `none` or `api-key`, pass `api_key="unused"` (the OpenAI SDK requires a non-empty key) and rely on the headers.
+    - Always pass `api_key="unused"` (both SDKs require a non-empty key): `http_client`'s hook replaces whatever header the SDK built from it.
   - `async def list_models(provider: AgentProvider) -> list[str]`:
     - `AsyncOpenAI(...).models.list()` for the OpenAI wires, `AsyncAnthropic(...).models.list()` for Anthropic.
     - Cached per `(provider.id, provider.updated_at)` for `LISTING_TTL_S = 300`. `refresh=True` bypasses the cache.
@@ -440,6 +441,16 @@ def test_placeholders_and_fill():
 ])
 def test_default_locality(url, expected):
     assert providers.default_locality(url) == expected
+
+@pytest.mark.parametrize("wire", ["openai_chat", "openai_responses", "anthropic_messages"])
+@pytest.mark.parametrize("style,header", [("bearer", "authorization"), ("x-api-key", "x-api-key"), ("api-key", "api-key"), ("none", None)])
+async def test_auth_style_alone_decides_the_credential_header(wire, style, header, capture):
+    m = providers.build_model(provider(wire=wire, auth_style=style, api_key=seal("k-123")), "m1")
+    await run_one_request(m)
+    sent = {k.lower() for k in capture.last.headers} & {"authorization", "x-api-key", "api-key"}
+    assert sent == ({header} if header else set())
+    if header:
+        assert capture.last.headers[header].endswith("k-123")
 
 async def test_build_model_sends_the_key_only_to_the_base_url(sealed_provider, capture):
     m = providers.build_model(sealed_provider, "m1")
@@ -478,6 +489,7 @@ The scripted-ping provider fixture serves an OpenAI Chat Completions response co
 
 **Files:**
 - Create: `backend/app/api/agent.py` (router `prefix="/agent"`, mounted with `prefix="/api"` and `dependencies=gated` in `main.py`, above the SPA mount)
+- Modify: `backend/app/debug.py` (`_UNTRACED`)
 - Test: `backend/tests/test_agent_api_providers.py`
 
 **Interfaces:**
@@ -505,10 +517,19 @@ The scripted-ping provider fixture serves an OpenAI Chat Completions response co
   - A change is listed when the catalog's current resolution differs from `catalog_base_url`/`catalog_wire` (what was copied), not from the row.
   - `would_default_local` is `default_locality(catalog_value) == "local"` for a `base_url` change.
   - Accepting sets that one field and its `catalog_*` twin. It never touches `locality`.
+  - Debug tracing never sees a provider's credentials. `debug.TraceMiddleware` traces `/api` request bodies as the app reads them, before the router seals them, and `debug.scrub` only recognizes secret-looking names, so a secret header under an innocuous name (`X-Client`) would reach stderr and the trace ring. Widen `debug._PRIVATE_CONTROLLER`'s structural exclusion, renamed `_UNTRACED`, to also match `^/api/agent/providers(?:/[^/]+)?$` and `^/api/agent/test$`: those requests are not traced at all, like the plugin controller today.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```python
+def test_debug_tracing_never_logs_a_provider_secret(debug_admin_client, capfd):
+    body = CUSTOM | {"api_key": "sk-opaque-0123", "headers": {"X-Client": "opaque-provider-012345"}, "secret_headers": ["X-Client"]}
+    p = debug_admin_client.post("/api/agent/providers", json=body).json()
+    debug_admin_client.patch(f"/api/agent/providers/{p['id']}", json={"headers": {"X-Client": "opaque-provider-678901"}, "secret_headers": ["X-Client"]})
+    trace = debug_admin_client.get("/api/debug").text
+    for v in ("sk-opaque-0123", "opaque-provider-012345", "opaque-provider-678901"):
+        assert v not in capfd.readouterr().err and v not in trace
+
 def test_provider_key_is_sealed_masked_and_kept(admin_client):
     p = admin_client.post("/api/agent/providers", json=CUSTOM | {"api_key": "sk-secret"}).json()
     assert p["api_key"] == "<hidden>"
@@ -992,7 +1013,7 @@ def test_hidden_passthrough_is_untouched():
     - For every tool, by shape rather than by name: walk the result, and in every mapping that has an `env` mapping beside any of `id`, `runner` or `command` (a server detail, as `get_server`, `wait_for_server`, `list_servers` and every server write's response return it; a `registry.portable.PortableServer` entry in an `export_servers` document, which deliberately has no `id`; an `mcpServers` entry), each `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept. A name list would miss `wait_for_server` and every write that echoes the detail. Masking a mapping that only looks like a server costs nothing; missing one leaks a value.
     - Encoded payloads, by shape too: every value under a key ending in `_base64` (`export_server_mcpb`'s `content_base64`, a zipped manifest whose plain env values no walk or `debug.scrub` can see) is replaced by `WITHHELD`, and the mapping gains `"note": "withheld: this run masks server details from a remote model"`. The bundle stays downloadable from the UI.
     - Anything else passes through `debug.scrub` only.
-  - `def apply_plain_values(tool: str, args: dict, exposure: Exposure) -> dict`. With `plain_values == "secret_only"`, for `create_server`/`update_server`, it sets the container's `secret_env` to every key in its `env` plus every name carried by a docker env flag in its `args` (the shapes Task 11's `seal_call_args` recognizes). The refusal below still stops such a call, but `seal_for_record` runs this rewrite first, so the refused call's `-e NAME=value` token is sealed in the history and stream too, not only kept out of the save. Scripts and commands are unchanged. With `allow` it returns `args` unchanged.
+  - `def apply_plain_values(tool: str, args: dict, exposure: Exposure) -> dict`. With `plain_values == "secret_only"`, for `create_server`/`update_server`, when the container carries a non-empty `env` or a docker env flag with a value in its `args`, it sets the container's `secret_env` to every key in its `env` plus every name carried by a docker env flag in its `args`. A container with neither is returned unchanged, so a rename or other non-env `update_server` keeps the stored secrecy (an injected `secret_env: []` would make `sealed.resolve` refuse the retained sealed values) (the shapes Task 11's `seal_call_args` recognizes). The refusal below still stops such a call, but `seal_for_record` runs this rewrite first, so the refused call's `-e NAME=value` token is sealed in the history and stream too, not only kept out of the save. Scripts and commands are unchanged. With `allow` it returns `args` unchanged.
   - `def plain_values_refusal(tool: str, args: dict, exposure: Exposure) -> str | None`. Under `secret_only`, every other `writes_launch_config` tool that can carry an env value and has no `secret_env` to set gets a refusal when its arguments carry one: `install_from_catalog`/`install_from_repository` with a non-empty `env`, `import_server_definition` with a non-empty definition `env`, and `import_servers` with any entry's `env` or `headers` non-empty, in both shapes `service.import_mcp_servers` accepts (a wrapped `{"mcpServers": {...}}` map or a bare map of servers) and in an `mcpelevator.servers` document's `servers` list. A remote entry carries its auth as `headers`, which the import stores as `env` with no `secret_env`. The text is `"this profile stores values only as secrets: use get_catalog_server or get_repository_draft, then create_server"`. `create_server`/`update_server` are refused too when their `args` embed an env value as a docker flag (`-e NAME=value`, `--env NAME=value`, `-eNAME=value`, `-e=NAME=value`, `--env=NAME=value`): `service.normalize_docker` moves those into `env` at save time, after the `secret_env` rewrite, so the value would be stored plain. A `-e NAME` without a value (a host passthrough) is allowed. The text is `"this profile stores values only as secrets: put the value in env, not in a -e flag"`. Refusing on the token shape over-refuses an identical-looking container argument; that is the safe direction. Otherwise `None`. `clone_server` copies stored values the agent didn't write, and `commit_blueprint` is already refused (Task 10). `PLAIN_VALUE_RULES: dict[str, Literal["rewrite", "refuse", "none"]]` names the handling of every `writes_launch_config` tool, and a test fails when one is missing.
   - `def scrub_messages(messages: list[ModelMessage]) -> list[ModelMessage]`. Applies `debug.scrub` to every text part, tool-call argument string value and tool-return string, for storage and streaming.
 
@@ -1062,6 +1083,15 @@ def test_secret_only_never_stores_a_docker_flag_value_plain(client, secret_only_
     scripted(call("create_server", {"spec": {"name": "d", "runner": "command", "command": "docker", "args": ["run", "-e", "NOTES=opaque-value", "img"], "env": {}}}), text("ok"))
     run = wait_status(start(...).id, "succeeded")
     assert server_by_name("d") is None and "opaque-value" not in run_row(run.id).history
+
+def test_secret_only_leaves_a_non_env_update_alone():
+    args = {"server_id": "s", "changes": {"name": "renamed"}}
+    assert exposure.apply_plain_values("update_server", args, Exposure(plain_values="secret_only", ...)) == args
+
+def test_secret_only_profile_can_rename_a_server_with_a_secret(client, secret_only_profile_allowing_update_server, server_with_secret):
+    scripted(call("update_server", {"server_id": server_with_secret, "changes": {"name": "renamed"}}), text("ok"))
+    wait_status(start(...).id, "succeeded")
+    srv = server_row(server_with_secret); assert srv.name == "renamed" and all(sealed.is_sealed(v) for v in srv.env.values())
 
 def test_every_launch_config_writer_has_a_plain_value_rule():
     assert {n for n, t in tools.TOOLS.items() if t.writes_launch_config} == set(exposure.PLAIN_VALUE_RULES)
@@ -1303,7 +1333,7 @@ def test_retention_sweep_deletes_old_finished_runs(client):
     - The decision is an atomic conditional `UPDATE agentapproval SET status=…, answered_by_…, answered_at WHERE id=:id AND status='pending'`. A rowcount of 0 → 409 `"this approval was already answered"`.
     - The answer's UPDATE is committed in its own transaction first. Only then, in a new transaction, `answer` counts the run's `pending` approvals. So whichever of two concurrent answers commits last sees zero pending; neither can miss the other's committed write and leave the run stranded.
     - When no approvals of the run remain `pending`, `answer` spawns `resume(run_id)` in its own task and returns. It changes no run status: `resume` owns the run's one `awaiting_approval` → `running` transition. Two different approvals of one run answered at once, or an answer racing the expiry sweep, may both spawn `resume`; the waiter dedup and the claim inside it still run the run exactly once.
-  - `resume(run_id)`, in order: return at once if a waiter for the run already exists (`_resume_waiting`, Task 13); wait for an execution slot; claim with the conditional transition `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`, returning (and releasing the slot) unless the rowcount is 1; then read the run's `AgentApproval` rows and build `DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in rows})`; then run `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, the stored history, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`. This is the only place a paused run's status changes to `running`, so no caller can claim it first and strand it.
+  - `resume(run_id)`, in order: return at once if a waiter for the run already exists (`_resume_waiting`, Task 13); wait for an execution slot; claim with the conditional transition `UPDATE agentrun SET status='running', updated_at=:now WHERE id=:run_id AND status='awaiting_approval'`, returning (and releasing the slot) unless the rowcount is 1; then read the run's `AgentApproval` rows whose `tool_call_id` is among the current batch's (`{c.tool_call_id for c in TypeAdapter(DeferredToolRequests).validate_json(run.deferred).approvals}`; rows from an earlier pause stay for the audit trail but are never resent, since pydantic-ai rejects result ids outside the latest response) and build `DeferredToolResults(approvals={a.tool_call_id: True if a.status == "approved" else ToolDenied(a.reason or "denied by <name>") for a in rows})`; then run `_execute(run_id, deferred_results=…)` with a fresh `Agent`, a fresh credential, the stored history, and `hooks.approved = lambda tcid: row.args if row.status == "approved" else None`. This is the only place a paused run's status changes to `running`, so no caller can claim it first and strand it.
   - The expiry sweep marks a `pending` row with `expires_at <= now` as `expired` (treated as Deny, reason `"approval expired"`) and spawns `resume(run_id)` when none remain pending.
   - The same 60-second sweep is the at-least-once backstop: it spawns `resume(run_id)` for every `awaiting_approval` run that has no `pending` approval left. A run whose answering request died between its commit and its claim therefore gets a waiting resume within one sweep, and runs as soon as a slot frees. A run that already has a waiter is skipped (Task 13's `_resume_waiting`).
 
@@ -1315,6 +1345,14 @@ def test_destructive_call_pauses_with_an_approval_row(client, destructive_profil
     run = start(...); wait_status(run.id, "awaiting_approval")
     [a] = approvals(run.id); assert (a.tool_name, a.status) == ("delete_server", "pending")
     assert server_exists(server)
+
+def test_two_successive_pauses_in_one_conversation(client, destructive_profile, two_servers):
+    a_id, b_id = two_servers
+    scripted(call("delete_server", {"server_id": a_id}), call("delete_server", {"server_id": b_id}), text("both gone"))
+    run = start(...); wait_status(run.id, "awaiting_approval"); answer(pending(run)[0].id, approve=True)
+    wait_status(run.id, "awaiting_approval"); answer(pending(run)[0].id, approve=True)
+    wait_status(run.id, "succeeded")
+    assert not server_exists(a_id) and not server_exists(b_id) and len(approvals(run.id)) == 2
 
 def test_approve_runs_the_call_and_continues(client, destructive_profile, server, admin_principal):
     ...; answer(a.id, approve=True); wait_status(run.id, "succeeded"); assert not server_exists(server)
