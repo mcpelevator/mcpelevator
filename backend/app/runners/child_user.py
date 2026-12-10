@@ -18,7 +18,8 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from app.config import get_settings
@@ -30,6 +31,16 @@ SETPRIV = "/usr/bin/setpriv"
 # with nothing changed skips the walk. Removed when the option is off, since root then
 # writes into those directories again.
 _MARKER = ".child-user"
+# Held back from setpriv's root stage and restored after the drop: every LD_*/LC_* and
+# locale variable, plus the rest of what glibc itself ignores for a setuid program
+# (unsecvars.h). All are plain shell names, so ``export`` can put them back.
+_LOADER_VAR = re.compile(r"(LD|LC)_[A-Za-z0-9_]+")
+_GLIBC_UNSECURE = frozenset({
+    "GCONV_PATH", "GETCONF_DIR", "GLIBC_TUNABLES", "HOSTALIASES", "LANG", "LANGUAGE",
+    "LOCALDOMAIN", "LOCPATH", "MALLOC_TRACE", "NIS_PATH", "NLSPATH", "RESOLV_HOST_CONF",
+    "RES_OPTIONS", "TMPDIR", "TZDIR",
+})
+_HELD = "MCPE_HELD_"
 # Image-wide caches every local child writes to (see the Dockerfile's ENV).
 _SHARED_CACHE_ENV = ("npm_config_cache", "UV_CACHE_DIR")
 
@@ -43,13 +54,24 @@ def ids() -> tuple[int, int] | None:
     return settings.child_uid, gid
 
 
-def wrap(argv: Sequence[str]) -> list[str]:
-    """``argv``, prefixed with the ``setpriv`` call that drops to the child user."""
+def wrap(argv: Sequence[str], env: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
+    """``(argv, env)`` that run ``argv`` with ``env`` as the child user.
+
+    ``setpriv`` starts as root, so it must never see a variable that makes the loader or
+    libc load code or data from a path the child controls (``LD_PRELOAD`` into a server's
+    own cache, say): those are renamed out of the way and a ``sh`` step put back after the
+    drop, by name only, so no value ever reaches a command line."""
     who = ids()
     if who is None:
-        return list(argv)
+        return list(argv), dict(env)
     uid, gid = who
-    return [
+    held = sorted(key for key in env if _unsafe_as_root(key))
+    safe = {key: value for key, value in env.items() if key not in held}
+    safe.update({_HELD + key: env[key] for key in held})
+    if held:
+        restore = "".join(f'export {k}="${{{_HELD}{k}}}"; unset {_HELD}{k}; ' for k in held)
+        argv = ["/bin/sh", "-c", restore + 'exec "$@"', "sh", *argv]
+    drop = [
         SETPRIV,
         f"--reuid={uid}",
         f"--regid={gid}",
@@ -57,8 +79,12 @@ def wrap(argv: Sequence[str]) -> list[str]:
         "--inh-caps=-all",
         "--no-new-privs",
         "--",
-        *argv,
     ]
+    return [*drop, *argv], safe
+
+
+def _unsafe_as_root(key: str) -> bool:
+    return bool(_LOADER_VAR.fullmatch(key)) or key in _GLIBC_UNSECURE
 
 
 def env(home: str | os.PathLike | None) -> dict[str, str]:
@@ -111,6 +137,12 @@ def prepare() -> None:
             raise RuntimeError(
                 f"MCPE_CHILD_UID: {root} would give the child user the data directory or "
                 f"the database; move it (npm_config_cache, UV_CACHE_DIR, MCPE_DB_PATH)"
+            )
+        # Below a folder inside the data dir, it would sit behind a root-only parent.
+        if root.is_relative_to(data) and root.parent != data:
+            raise RuntimeError(
+                f"MCPE_CHILD_UID: {root} must be directly in {data} or outside it "
+                f"(npm_config_cache, UV_CACHE_DIR)"
             )
     # Traversable, not listable, so children reach their own directories and nothing else.
     os.chown(data, 0, 0)

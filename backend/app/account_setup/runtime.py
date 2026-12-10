@@ -68,12 +68,13 @@ class Desktop:
         )
 
     async def run(self, argv, *, directory=None, timeout=30):
+        # The same unprivileged user as the server's own processes, when set.
+        argv, env = child_user.wrap(argv, self.env)
         try:
             process = await asyncio.create_subprocess_exec(
-                # The same unprivileged user as the server's own processes, when set.
-                *child_user.wrap(argv),
+                *argv,
                 cwd=directory or self.root,
-                env=self.env,
+                env=env,
                 start_new_session=True,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,

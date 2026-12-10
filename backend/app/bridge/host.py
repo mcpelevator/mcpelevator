@@ -2265,14 +2265,15 @@ def _build_transport(spec: dict):
     if kind == "sse":
         return SSETransport(url=spec["command"], headers=headers, auth=auth)
     argv = [spec["command"], *(spec.get("args") or [])]
+    env = _child_env(spec)
     if os.environ.get(_server_cache.BRIDGE_ENV_KEY):
         # A local runner (only those get a cache dir): drop to MCPE_CHILD_UID when set.
         # Never the docker runner's CLI, which needs the daemon socket.
-        argv = _child_user.wrap(argv)
+        argv, env = _child_user.wrap(argv, env)
     return _SharedStdioTransport(
         command=argv[0],
         args=argv[1:],
-        env=_child_env(spec),
+        env=env,
         cwd=spec.get("cwd") or None,
         serialize_client_requests=bool(spec.get("serialize_client_requests")),
         attach_stderr_on_error=bool(spec.get("attach_stderr_on_error")),

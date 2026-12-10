@@ -580,10 +580,11 @@ class ServerUnit:
         self.logs.append(f"[mcpelevator] attempt {attempt}/{max_attempts}: {phase}")
         try:
             async with asyncio.timeout(timeout):
+                argv, env = self._child_exec("/bin/sh", "-e", "-c", DPKG_REPAIR_PREAMBLE + script)
                 self.setup_proc = await asyncio.create_subprocess_exec(
-                    *self._child_argv("/bin/sh", "-e", "-c", DPKG_REPAIR_PREAMBLE + script),
+                    *argv,
                     cwd=cwd,
-                    env=self._effective_child_env(),
+                    env=env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
@@ -803,10 +804,11 @@ class ServerUnit:
         # PEM key), read chunks, or a line cap is still matched whole.
         buf = bytearray()
         dropped = False
+        argv, env = self._child_exec("/bin/sh", "-e", "-c", DPKG_REPAIR_PREAMBLE + command)
         proc = await asyncio.create_subprocess_exec(
-            *self._child_argv("/bin/sh", "-e", "-c", DPKG_REPAIR_PREAMBLE + command),
+            *argv,
             cwd=self._effective_child_cwd(),
-            env=self._effective_child_env(),
+            env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -1152,9 +1154,10 @@ class ServerUnit:
         cache = server_cache.cache_env(self.cache_dir) if self.cache_dir is not None else {}
         return {**base, **cache, **child_user.env(self.cache_dir), **self.spec.env}
 
-    def _child_argv(self, *argv: str) -> list[str]:
+    def _child_exec(self, *argv: str) -> tuple[list[str], dict[str, str]]:
         # Only a local runner's shells run third-party code; they drop to MCPE_CHILD_UID.
-        return child_user.wrap(argv) if self.cache_dir is not None else list(argv)
+        env = self._effective_child_env()
+        return child_user.wrap(argv, env) if self.cache_dir is not None else (list(argv), env)
 
     def _effective_child_cwd(self) -> str:
         settings = get_settings()

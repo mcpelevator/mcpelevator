@@ -28,7 +28,9 @@ def child_uid(monkeypatch):
 
 def test_off_by_default_changes_nothing():
     assert child_user.ids() is None
-    assert child_user.wrap(["npx", "-y", "pkg"]) == ["npx", "-y", "pkg"]
+    assert child_user.wrap(["npx", "-y", "pkg"], {"LD_PRELOAD": "x"}) == (
+        ["npx", "-y", "pkg"], {"LD_PRELOAD": "x"}
+    )
     assert child_user.env("/data/cache/x") == {}
     child_user.prepare()  # no-op, even when not root
 
@@ -40,10 +42,42 @@ def test_rejects_root_ids(monkeypatch):
 
 
 def test_wrap_drops_to_the_child_user(child_uid):
-    assert child_user.wrap(["npx", "-y", "pkg"]) == [
-        child_user.SETPRIV, "--reuid=99", "--regid=100", "--clear-groups",
-        "--inh-caps=-all", "--no-new-privs", "--", "npx", "-y", "pkg",
-    ]
+    assert child_user.wrap(["npx", "-y", "pkg"], {"PATH": "/bin"}) == (
+        [
+            child_user.SETPRIV, "--reuid=99", "--regid=100", "--clear-groups",
+            "--inh-caps=-all", "--no-new-privs", "--", "npx", "-y", "pkg",
+        ],
+        {"PATH": "/bin"},
+    )
+
+
+def test_setpriv_never_sees_loader_or_locale_variables(child_uid):
+    """setpriv runs as root until it drops: LD_PRELOAD pointed at a server's own cache
+    would run that library as root. Such variables are renamed for setpriv and put
+    back by a sh step after the drop, by name only."""
+    import subprocess
+
+    env = {
+        "PATH": os.environ["PATH"],
+        "LD_PRELOAD": "/data/cache/s1/evil.so",
+        "LC_ALL": "/data/cache/s1/locale",
+        "GCONV_PATH": "/data/cache/s1",
+        "TOKEN": "keep me",
+        "LD_ODD_VALUE": "a b\nc \"$(id)\"",
+    }
+    argv, root_env = child_user.wrap(["/usr/bin/env"], env)
+    assert not any(child_user._unsafe_as_root(key) for key in root_env)
+    assert root_env["TOKEN"] == "keep me"
+    assert not any(value in " ".join(argv) for value in env.values() if value != env["PATH"])
+
+    # Run everything after setpriv: what the dropped process does.
+    after = argv[argv.index("--") + 1:]
+    out = subprocess.run(after, env=root_env, capture_output=True, text=True, check=True).stdout
+    seen = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    for key in ("LD_PRELOAD", "LC_ALL", "GCONV_PATH", "TOKEN"):
+        assert seen[key] == env[key]
+    assert env["LD_ODD_VALUE"] in out
+    assert not any(key.startswith("MCPE_HELD_") for key in seen)
     assert child_user.env("/data/cache/x") == {"HOME": "/data/cache/x"}
 
 
@@ -112,15 +146,19 @@ def test_prepare_hides_the_data_dir_and_hands_over_child_dirs(child_uid, tmp_pat
     assert (data / "repos").is_dir() and (data / ".npm-cache").is_dir()
 
 
-@pytest.mark.parametrize("key", ["UV_CACHE_DIR", "MCPE_DB_PATH"])
-def test_prepare_refuses_to_hand_over_the_data_dir_or_database(child_uid, tmp_path, monkeypatch, key):
+@pytest.mark.parametrize(
+    ("key", "where", "message"),
+    [
+        ("UV_CACHE_DIR", "..", "child user"),  # an ancestor of the data dir
+        ("MCPE_DB_PATH", "cache/registry.db", "child user"),  # the registry in a child root
+        ("npm_config_cache", "shared/npm", "directly in"),  # behind a root-only folder
+    ],
+)
+def test_prepare_refuses_unsafe_layouts(child_uid, tmp_path, monkeypatch, key, where, message):
     data = tmp_path.resolve() / "data"
     data.mkdir()
     monkeypatch.setenv("MCPE_DATA_DIR", str(data))
-    if key == "UV_CACHE_DIR":
-        monkeypatch.setenv(key, str(tmp_path))  # an ancestor of the data dir
-    else:
-        monkeypatch.setenv(key, str(data / "cache" / "registry.db"))
+    monkeypatch.setenv(key, str((data / where).resolve()) if where != ".." else str(tmp_path.resolve()))
     get_settings.cache_clear()
     old_umask = os.umask(0o022)
     try:
@@ -129,7 +167,7 @@ def test_prepare_refuses_to_hand_over_the_data_dir_or_database(child_uid, tmp_pa
             patch.object(os, "access", return_value=True),
             patch.object(os, "chown") as chown,
             patch.object(os, "lchown") as lchown,
-            pytest.raises(RuntimeError, match="child user"),
+            pytest.raises(RuntimeError, match=message),
         ):
             child_user.prepare()
     finally:
@@ -211,7 +249,7 @@ async def test_unit_shells_drop_for_local_runners_only(child_uid, tmp_path, monk
     assert all(argv[-4:-1] == ("/bin/sh", "-e", "-c") for argv in spawned)
 
     unit.cache_dir = None  # what a docker/remote unit has
-    assert unit._child_argv("/bin/sh", "-c", "x") == ["/bin/sh", "-c", "x"]
+    assert unit._child_exec("/bin/sh", "-c", "x")[0] == ["/bin/sh", "-c", "x"]
 
 
 async def test_account_setup_commands_drop_too(child_uid, tmp_path, monkeypatch):
