@@ -604,12 +604,12 @@ Put the shared fixtures (`admin_client`, `member_client` with enforcement on and
     - Every other tool: `False`.
   - `AGENT_SETTINGS = frozenset({"agent", "agent_model_catalog_url", "agent_max_concurrent_runs", "agent_run_retention_days", "agent_approval_timeout_s"})` and `AGENT_USER_FIELDS = frozenset({"agent"})`.
   - `def touches_agent_config(tool: str, args: dict) -> bool`. The spec's "the agent's own configuration is never editable by its runs". Returns `True` for `update_settings` whose `changes` name any key in `AGENT_SETTINGS`, and for `create_user`/`update_user` whose arguments name a key in `AGENT_USER_FIELDS` (if the control MCP ever exposes it). The browser's `PATCH /api/settings` and `/api/users` keep every field; only an agent run's tool call is refused.
-  - `def touches_hosted_tool_fields(tool: str, args: dict, source_health_tool: str | None = None) -> bool`. Returns `True` when the call would set or copy a field in `HOSTED_TOOL_FIELDS`:
+  - `def touches_hosted_tool_fields(tool: str, args: dict, stored_health_tool: str | None = None) -> bool`. Returns `True` when the call would set, copy or redirect a field in `HOSTED_TOOL_FIELDS`. `stored_health_tool` is the `health_check_tool` of the row named by `args["server_id"]`:
     - `create_server`: a non-null value for one of them in `args["spec"]`.
-    - `update_server`: one of them in `args["changes"]`.
+    - `update_server`: one of them in `args["changes"]`, or `stored_health_tool` is set and `args["changes"]` names `disabled_tools` or `tool_overrides`. The check calls its tool by the exposed name through the bridge (`supervisor.unit._health_tool_call`), and `bridge.host._ToolTransform` resolves that name after the policy is applied: hiding the checked tool and renaming another onto its name (`test_hiding_a_tool_frees_its_name_for_a_rename`), or adding that name as an alias, makes every later check call a different tool with the stored arguments. Plan 1 refuses any tool-policy edit on a server with a tool health check rather than computing which edits redirect it; Plan 2 binds the check to an upstream identity and lifts this. Tool policy on every other server stays a safe field.
     - `import_server_definition`: one of them non-null in `args["definition"]["launch"]` (`plugins.detached.Launch` carries both).
     - `import_servers`: any `mcpelevator.servers` entry with one of them non-null (`registry.portable` exports `health_check_tool`).
-    - `clone_server`: `source_health_tool` is set. `registry.service.clone_server` copies the source's health check; the gate reads the source row.
+    - `clone_server`: `stored_health_tool` is set. `registry.service.clone_server` copies the source's health check; the gate reads the source row.
     - `commit_blueprint`: always `True`. A blueprint revision carries a whole `detached.Launch` that can't be read from the arguments. Plan 2 replaces this with an inspection of the stored preview.
     - `install_from_catalog` and `install_from_repository`: `False`. Their arguments have no health-check field, and the catalog and repository drafts never set one.
 
@@ -816,7 +816,7 @@ def test_deactivated_user_credential_resolves_to_nobody(enforced_client, member)
   - `class CallGate(WrapperToolset)`, `async def call_tool(self, name, tool_args, ctx, tool)`. In order:
     1. `switches.refusal(...)` → raise `AgentStopped(reason)` (a module exception; the supervisor ends the run `cancelled` with the reason).
     2. `not offered(...)` → raise `ModelRetry(f"{name} is not available to this agent profile")`.
-    3. `tools.touches_hosted_tool_fields(name, tool_args, source_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent")`. `source_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server`, else `None`.
+    3. `tools.touches_hosted_tool_fields(name, tool_args, stored_health_tool)` → raise `ModelRetry("hosted-tool permissions are not available yet: health_check_tool and health_check_arguments can't be set by the agent, and a server with a tool health check keeps its tool policy")`. `stored_health_tool` is the `health_check_tool` of the `server_id` row for `clone_server` and `update_server`, else `None`.
        Then `tools.touches_agent_config(name, tool_args)` → raise `ModelRetry("an agent run can't change the agent's own settings")`. This runs for approved calls too: no Approval can grant it.
        The same checks also run in `approval_required_func`: a call that touches these fields is never deferred. It reaches `call_tool` and is refused there, so no Approval row is ever written for it.
     4. `exposure.plain_values_refusal(name, tool_args, exposure.effective(snapshot))` → raise `ModelRetry(reason)`. Then `exposure.apply_plain_values(name, tool_args, exposure.effective(snapshot))` (Task 12). The refusal also runs in `approval_required_func`, like step 3, so a refused call is never deferred.
@@ -866,12 +866,18 @@ def test_confirm_skip_and_add(client, admin):
     ("import_server_definition", {"definition": {"version": 1, "name": "d", "launch": LAUNCH | {"health_check_tool": "x"}}}),
     ("import_servers", {"config": {"format": "mcpelevator.servers", "version": 1, "servers": [ENTRY | {"health_check_tool": "x"}]}}),
     ("clone_server", {"server_id": SERVER_WITH_HEALTH_TOOL}),
+    ("update_server", {"server_id": SERVER_WITH_HEALTH_TOOL, "changes": {"disabled_tools": ["ping"], "tool_overrides": {"wipe": {"name": "ping"}}}}),  # redirects the check
+    ("update_server", {"server_id": SERVER_WITH_HEALTH_TOOL, "changes": {"tool_overrides": {"wipe": {"aliases": ["ping"]}}}}),
     ("commit_blueprint", {"namespace": "n", "name": "b", "preview_id": "p"}),
 ])
 def test_hosted_tool_fields_are_refused_by_every_writer_without_an_approval(client, admin, tool, args):
     out = run_agent(client, policy(tier="destructive"), script=call(tool, args))
     assert not deferred(out)
     assert "hosted-tool permissions are not available yet" in last_tool_return(out)
+
+def test_tool_policy_edit_on_a_server_without_a_health_tool_is_not_refused(client, admin, npx_server):
+    out = run_agent(client, policy(tier="write"), script=call("update_server", {"server_id": npx_server, "changes": {"disabled_tools": ["a"]}}))
+    assert "hosted-tool permissions" not in json.dumps(dump(out.all_messages()))
 
 def test_clone_of_a_server_without_a_health_tool_is_not_refused(client, admin, npx_server):
     out = run_agent(client, policy(tier="write"), script=call("clone_server", {"server_id": npx_server}))
@@ -1016,7 +1022,7 @@ def test_hidden_passthrough_is_untouched():
     A deleted profile counts as unchanged (snapshot values); a deleted provider counts as `remote`. A later change can tighten a running or paused run but never loosen it: `effective` writes its result back into `snapshot.exposure`, so the snapshot is a ratchet holding the strictest exposure the run has seen. A profile tightened and then restored still resolves to the tightened value for that run. The supervisor stores `snapshot` with every history write (each checkpoint, `_pause`, and every exit, Task 13), so the ratchet survives a pause, a resume and a restart. The gate (`offered`'s credential rule, `apply_plain_values`), the masking processor and `_pause` all call `effective(snapshot)`, never `snapshot.exposure` directly.
   - `def masking_processor(snapshot: RunSnapshot, provider_id: str) -> Callable[[RunContext, list[ModelMessage]], list[ModelMessage]]`. Used as `ProcessHistory(...)` on the run's Agent. Before every request it calls `effective(snapshot)`. When the effective locality is `remote` and the effective masking is `"masked"`, it replaces each `ToolReturnPart.content` with `mask_result(part.tool_name, part.content, args_of(part.tool_call_id))`. Already-masked content is idempotent.
   - `def mask_result(tool: str, content: Any, call_args: dict) -> Any`:
-    - For `get_server_logs`, `run_server_diagnostics` and `server_health`: each line goes through `sealed.hide_values` with the target server's secret values, then `debug.scrub`. The secret values are read with `runners.build_spec(server).env[k]` for `k in sealed.secret_keys(server.env)`; `build_spec` stays the decrypt site.
+    - For `get_server_logs`, `run_server_diagnostics` and `server_health`: never line by line. `sealed.hide_values` matches a whole value against its input bytes, so a value containing a newline would survive in two halves. Each list of lines in the result is joined with `"\n"` into one byte stream, masked once with `sealed.hide_values(raw, values, open_start=True, open_end=True)` (a tail may have cut a value at its head, and the log goes on past its end, so a 4+ byte fragment at either edge is hidden too), and split back into lines. Every string field is masked whole the same way. Then `debug.scrub`. The secret values are read with `runners.build_spec(server).env[k]` for `k in sealed.secret_keys(server.env)`; `build_spec` stays the decrypt site.
     - For every tool, by shape rather than by name: walk the result, and in every mapping that has an `env` mapping beside any of `id`, `runner` or `command` (a server detail, as `get_server`, `wait_for_server`, `list_servers` and every server write's response return it; a `registry.portable.PortableServer` entry in an `export_servers` document, which deliberately has no `id`; an `mcpServers` entry), each `env`/header value that is not `HIDDEN` becomes `WITHHELD`, keys kept. A name list would miss `wait_for_server` and every write that echoes the detail. Masking a mapping that only looks like a server costs nothing; missing one leaks a value.
     - Encoded payloads, by shape too: every value under a key ending in `_base64` (`export_server_mcpb`'s `content_base64`, a zipped manifest whose plain env values no walk or `debug.scrub` can see) is replaced by `WITHHELD`, and the mapping gains `"note": "withheld: this run masks server details from a remote model"`. The bundle stays downloadable from the UI.
     - Anything else passes through `debug.scrub` only.
@@ -1027,6 +1033,17 @@ def test_hidden_passthrough_is_untouched():
 - [ ] **Step 1: Write the failing tests**
 
 ```python
+def test_masked_remote_masks_a_multiline_secret_across_log_lines(server_with_secret_value("FIRST-HALF\nSECOND-HALF")):
+    snap = snapshot(masking="masked", locality="remote")
+    msgs = [tool_return("get_server_logs", {"lines": ["a FIRST-HALF", "SECOND-HALF b"]}, args={"server_id": server_with_secret_value})]
+    out = json.dumps(dump(exposure.masking_processor(snap, PROVIDER_REMOTE)(ctx(), msgs)))
+    assert "FIRST-HALF" not in out and "SECOND-HALF" not in out
+
+def test_masked_remote_hides_a_secret_cut_by_the_tail(server_with_secret_value("OPAQUE-SECRET-VALUE")):
+    msgs = [tool_return("get_server_logs", {"lines": ["SECRET-VALUE then text"]}, args={"server_id": server_with_secret_value})]
+    out = json.dumps(dump(exposure.masking_processor(snapshot(masking="masked", locality="remote"), PROVIDER_REMOTE)(ctx(), msgs)))
+    assert "SECRET-VALUE" not in out
+
 def test_masked_remote_masks_log_lines_and_env_values(server_with_secret):
     snap = snapshot(masking="masked", locality="remote")
     msgs = [tool_return("get_server_logs", {"lines": ["token=S3CRET-VALUE ok"]}, args={"server_id": server_with_secret})]
