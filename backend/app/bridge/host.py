@@ -1315,7 +1315,7 @@ def _child_env(spec: dict) -> dict[str, str]:
     # bridge's env: XDG_CACHE_HOME / PLAYWRIGHT_BROWSERS_PATH, unless the server sets them.
     cache_dir = os.environ.get(_server_cache.BRIDGE_ENV_KEY)
     cache = _server_cache.cache_env(cache_dir) if cache_dir else {}
-    return {**base, **cache, **_child_user.env(cache_dir), **server_env}
+    return {**base, **cache, **_child_user.env(bool(cache_dir)), **server_env}
 
 
 def _build_oauth_auth(oauth: dict):

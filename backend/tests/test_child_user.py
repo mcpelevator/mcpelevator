@@ -31,7 +31,7 @@ def test_off_by_default_changes_nothing():
     assert child_user.wrap(["npx", "-y", "pkg"], {"LD_PRELOAD": "x"}) == (
         ["npx", "-y", "pkg"], {"LD_PRELOAD": "x"}
     )
-    assert child_user.env("/data/cache/x") == {}
+    assert child_user.env(True) == {}
     child_user.prepare()  # no-op, even when not root
 
 
@@ -78,7 +78,9 @@ def test_setpriv_never_sees_loader_or_locale_variables(child_uid):
         assert seen[key] == env[key]
     assert env["LD_ODD_VALUE"] in out
     assert not any(key.startswith("MCPE_HELD_") for key in seen)
-    assert child_user.env("/data/cache/x") == {"HOME": "/data/cache/x"}
+    home = str(get_settings().data_dir.resolve() / "home")
+    assert child_user.env(True) == {"HOME": home}
+    assert child_user.env(False) == {}
 
 
 def test_bridge_drops_local_children_but_never_the_docker_cli(child_uid):
@@ -91,7 +93,7 @@ def test_bridge_drops_local_children_but_never_the_docker_cli(child_uid):
     kwargs = stdio.call_args.kwargs
     assert kwargs["command"] == child_user.SETPRIV
     assert kwargs["args"][-3:] == ["npx", "-y", "pkg"]
-    assert kwargs["env"]["HOME"] == "/data/cache/s1"
+    assert kwargs["env"]["HOME"] == child_user.env(True)["HOME"]
 
     # The docker runner gets no cache dir: its CLI keeps root and the daemon socket.
     with (
@@ -240,7 +242,8 @@ async def test_unit_shells_drop_for_local_runners_only(child_uid, tmp_path, monk
         args=[], env={}, setup_script="true", config_hash="h",
     ))
     assert unit.cache_dir is not None
-    assert unit._effective_child_env()["HOME"] == str(unit.cache_dir)
+    # Not the cache dir: clearing the cache must not delete a server's saved state.
+    assert unit._effective_child_env()["HOME"] == child_user.env(True)["HOME"]
     with pytest.raises(_AttemptFailed):
         await unit._run_shell("setup", "true", cwd=str(tmp_path), timeout=5, attempt=1, max_attempts=1)
     with pytest.raises(OSError):

@@ -31,6 +31,10 @@ SETPRIV = "/usr/bin/setpriv"
 # with nothing changed skips the walk. Removed when the option is off, since root then
 # writes into those directories again.
 _MARKER = ".child-user"
+HOME_DIRNAME = "home"
+# The Secret Service keyring scripts/docker-entrypoint.sh starts, as the child user when
+# this is on, so dropped servers can reach their saved sessions.
+VAULT_DIRNAME = "account-vault"
 # Held back from setpriv's root stage and restored after the drop: every LD_*/LC_* and
 # locale variable, plus the rest of what glibc itself ignores for a setuid program
 # (unsecvars.h). All are plain shell names, so ``export`` can put them back.
@@ -87,12 +91,13 @@ def _unsafe_as_root(key: str) -> bool:
     return bool(_LOADER_VAR.fullmatch(key)) or key in _GLIBC_UNSECURE
 
 
-def env(home: str | os.PathLike | None) -> dict[str, str]:
-    """``HOME`` for a dropped child (root's home isn't writable to it): the server's cache
-    directory. Empty when the option is off, so nothing changes for root children."""
-    if ids() is None or home is None:
+def env(dropped: bool) -> dict[str, str]:
+    """``HOME`` for a dropped child, since root's isn't writable to it: one persistent
+    ``<data>/home`` they all share, as root's children shared ``/root``. Not the server's
+    cache, which clearing deletes. Empty when the option is off or the child isn't dropped."""
+    if ids() is None or not dropped:
         return {}
-    return {"HOME": str(home)}
+    return {"HOME": str(get_settings().data_dir.resolve() / HOME_DIRNAME)}
 
 
 def own(path: Path) -> None:
@@ -103,10 +108,10 @@ def own(path: Path) -> None:
 
 
 def child_roots(data_dir: Path) -> set[Path]:
-    """The directories the children write to: per-server caches, checkouts, and the shared
-    npm/uv caches."""
+    """The directories the children write to: per-server caches, checkouts, their home, the
+    account vault, and the shared npm/uv caches."""
     data = data_dir.resolve()
-    roots = {cache_root(data), data / REPOS_DIRNAME}
+    roots = {cache_root(data), data / REPOS_DIRNAME, data / HOME_DIRNAME, data / VAULT_DIRNAME}
     roots |= {Path(os.environ[k]).resolve() for k in _SHARED_CACHE_ENV if os.environ.get(k)}
     return roots
 

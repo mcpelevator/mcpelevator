@@ -62,7 +62,7 @@ class Desktop:
             {
                 **inherited,
                 **cache.cache_env(home),
-                **child_user.env(home),
+                **child_user.env(True),
                 **spec.env,
             },
         )

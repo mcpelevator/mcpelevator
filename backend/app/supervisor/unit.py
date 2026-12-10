@@ -1152,7 +1152,7 @@ class ServerUnit:
         # Same cache as the launched child, so a setup script's `npx playwright install` or
         # model download lands where the server will look. The server's env still wins.
         cache = server_cache.cache_env(self.cache_dir) if self.cache_dir is not None else {}
-        return {**base, **cache, **child_user.env(self.cache_dir), **self.spec.env}
+        return {**base, **cache, **child_user.env(self.cache_dir is not None), **self.spec.env}
 
     def _child_exec(self, *argv: str) -> tuple[list[str], dict[str, str]]:
         # Only a local runner's shells run third-party code; they drop to MCPE_CHILD_UID.

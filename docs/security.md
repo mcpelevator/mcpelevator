@@ -236,7 +236,8 @@ and `no_new_privs` (`app.runners.child_user`). `setpriv` itself starts as root, 
 a variable that makes the loader or libc read from a path the child controls (`LD_*`, `LC_*`,
 `LANG`, and the rest of glibc's setuid list): those are renamed for it and restored by a `sh`
 step after the drop. A shared npm or uv cache must sit directly in the data directory or outside
-it.
+it. Their `HOME` is `<data>/home`, shared by every local server and kept when a server's cache is
+cleared, and the account vault (the Secret Service bus and keyring) runs as the same user.
 A different UID can't read the control plane's or the bridge's `/proc/<pid>/environ`, and
 without the socket's group it can't use a mounted `/var/run/docker.sock`. At boot the data
 directory is set to `0711` and every entry in it except the child roots (`cache/`, `repos/`, the
