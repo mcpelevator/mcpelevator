@@ -26,7 +26,7 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _unwrap(entry: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _unwrap(entry: dict[str, Any], *, meta_key: str = _META_KEY) -> tuple[dict[str, Any], str]:
     """
     Extract the server document and status from a registry entry.
     
@@ -38,8 +38,8 @@ def _unwrap(entry: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """
     if isinstance(entry.get("server"), dict):
         server = entry["server"]
-        official = _dict_or_empty(_dict_or_empty(entry.get("_meta")).get(_META_KEY))
-        return server, str(official.get("status") or "active")
+        meta = _dict_or_empty(_dict_or_empty(entry.get("_meta")).get(meta_key))
+        return server, str(meta.get("status") or "active")
     return entry, str(entry.get("status") or "active")
 
 
@@ -70,7 +70,9 @@ def dedupe_latest(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(by_name.values())
 
 
-def _list_item(entry: dict[str, Any]) -> dict[str, Any]:
+def _list_item(
+    entry: dict[str, Any], *, source: str = "official", meta_key: str = _META_KEY
+) -> dict[str, Any]:
     """
     Normalize a registry server entry for list responses.
     
@@ -80,7 +82,7 @@ def _list_item(entry: dict[str, Any]) -> dict[str, Any]:
     Returns:
     	dict[str, Any]: Normalized list-item metadata for the server.
     """
-    server, status = _unwrap(entry)
+    server, status = _unwrap(entry, meta_key=meta_key)
     name = str(server.get("name") or "")
     version = server.get("version")
     packages = server.get("packages") or []
@@ -117,7 +119,7 @@ def _list_item(entry: dict[str, Any]) -> dict[str, Any]:
         installable = False
 
     return {
-        "source": "official",
+        "source": source,
         "id": name,
         "name": name,
         "title": server.get("title") or name,
@@ -131,7 +133,9 @@ def _list_item(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def to_detail(entry: dict[str, Any]) -> dict[str, Any]:
+def to_detail(
+    entry: dict[str, Any], *, source: str = "official", meta_key: str = _META_KEY
+) -> dict[str, Any]:
     """
     Convert an official registry document into detail metadata and install drafts.
     
@@ -141,7 +145,7 @@ def to_detail(entry: dict[str, Any]) -> dict[str, Any]:
     Returns:
     	dict[str, Any]: Normalized detail data containing server metadata, package drafts, and remotes.
     """
-    server, status = _unwrap(entry)
+    server, status = _unwrap(entry, meta_key=meta_key)
     name = str(server.get("name") or "")
     version = server.get("version")
     packages = server.get("packages") or []
@@ -165,7 +169,7 @@ def to_detail(entry: dict[str, Any]) -> dict[str, Any]:
         notes.append(reason)
 
     return {
-        "source": "official",
+        "source": source,
         "manual_install": False,
         "notes": notes,
         "server": {

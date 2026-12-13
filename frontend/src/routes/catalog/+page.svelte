@@ -20,6 +20,48 @@
 
 	// ---- Browse state ---------------------------------------------------------
 	let search = $state('');
+	const DEFAULT_REGISTRY_PAGE_SIZE = 30;
+	type RegistryFilters = Pick<
+		Parameters<typeof listCatalog>[0],
+		'version' | 'updatedSince' | 'includeDeleted' | 'limit'
+	>;
+	let versionFilter = $state('');
+	let updatedSince = $state('');
+	let includeDeleted = $state(false);
+	let pageSize = $state(DEFAULT_REGISTRY_PAGE_SIZE);
+	// The form is a draft. Keyword searches and retries only use the last applied
+	// filters, so they cannot submit incomplete or out-of-range input.
+	let appliedRegistryFilters: RegistryFilters = { limit: DEFAULT_REGISTRY_PAGE_SIZE };
+
+	function browseQuery(): Parameters<typeof listCatalog>[0] {
+		return {
+			source,
+			search: search.trim() || undefined,
+			...(activeSource?.registry_filters ? appliedRegistryFilters : {})
+		};
+	}
+
+	function applyRegistryFilters(event: SubmitEvent) {
+		event.preventDefault();
+		appliedRegistryFilters = {
+			version: versionFilter.trim() || undefined,
+			updatedSince: updatedSince ? new Date(updatedSince).toISOString() : undefined,
+			includeDeleted: includeDeleted || undefined,
+			limit: pageSize
+		};
+		clearTimeout(searchTimer);
+		void runSearch();
+	}
+
+	function clearRegistryFilters() {
+		versionFilter = '';
+		updatedSince = '';
+		includeDeleted = false;
+		pageSize = DEFAULT_REGISTRY_PAGE_SIZE;
+		appliedRegistryFilters = { limit: DEFAULT_REGISTRY_PAGE_SIZE };
+		clearTimeout(searchTimer);
+		void runSearch();
+	}
 	let servers = $state<CatalogServer[]>([]);
 	let nextCursor = $state<string | null>(null);
 	let loading = $state(true);
@@ -86,6 +128,7 @@
 	// A monotonically increasing token guards against out-of-order responses: a
 	// stale in-flight query (slow network) can't clobber a newer one's results.
 	let queryToken = 0;
+	let appliedQuery: Parameters<typeof listCatalog>[0] = {};
 
 	let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -114,7 +157,8 @@
 		error = null;
 		autoLoads = 0; // a fresh query gets a fresh sparse-page budget
 		try {
-			const res = await listCatalog({ source, search: search.trim() || undefined });
+			appliedQuery = browseQuery();
+			const res = await listCatalog(appliedQuery);
 			if (token !== queryToken) return; // a newer query superseded this one
 			servers = res.servers;
 			nextCursor = res.next_cursor;
@@ -174,12 +218,14 @@
 		// Invalidate any in-flight pagination immediately: bumping the token now means a
 		// Load-more click before the debounce fires can't append a stale page.
 		queryToken++;
+		nextCursor = null;
 		clearTimeout(searchTimer);
 		searchTimer = setTimeout(runSearch, 300);
 	}
 
 	function selectSource(id: string) {
 		if (id === source) return;
+		clearTimeout(searchTimer);
 		source = id;
 		nextCursor = null;
 		selectedTypes = []; // types differ per source; start unfiltered
@@ -187,15 +233,11 @@
 	}
 
 	async function loadMore() {
-		if (!nextCursor || loadingMore) return;
+		if (!nextCursor || loading || loadingMore) return;
 		const token = queryToken; // don't append if the query changed mid-flight
 		loadingMore = true;
 		try {
-			const res = await listCatalog({
-				source,
-				search: search.trim() || undefined,
-				cursor: nextCursor
-			});
+			const res = await listCatalog({ ...appliedQuery, cursor: nextCursor });
 			if (token !== queryToken) return;
 			// Drop any server already shown: the registry paginates by name:version, so a
 			// server's versions can straddle a page boundary even after server-side dedup.
@@ -204,7 +246,7 @@
 			servers = [...servers, ...fresh];
 			nextCursor = res.next_cursor;
 		} catch (err) {
-			flashToast(errorMessage(err), 'error');
+			if (token === queryToken) flashToast(errorMessage(err), 'error');
 		} finally {
 			loadingMore = false;
 		}
@@ -214,7 +256,7 @@
 	// review form. Prefers the first auto-installable package; otherwise hands off a
 	// manual scaffold, carrying the reason / remote endpoints so the form isn't blank.
 	async function install(server: CatalogServer) {
-		if (installing) return;
+		if (installing || server.status === 'deleted') return;
 		installing = rowKey(server);
 		try {
 			// Resolve the version the operator picked in the dropdown (defaults to the
@@ -342,10 +384,42 @@
 				bind:value={search}
 				oninput={onSearchInput}
 				placeholder="Search MCP servers…"
+				maxlength={activeSource?.registry_filters ? 500 : undefined}
 				aria-label="Search the catalog"
 				class="w-full rounded-lg border border-[var(--color-line)] bg-[var(--color-surface-2)] py-2.5 pl-9 pr-3 text-sm text-[var(--color-ink)] outline-none transition placeholder:text-[var(--color-ink-dim)] focus:border-[var(--color-line-strong)]"
 			/>
 		</div>
+		{#if activeSource?.registry_filters}
+			<details class="rounded-lg border border-[var(--color-line)] p-3 text-sm">
+				<summary class="cursor-pointer font-medium text-[var(--color-ink)]">Registry filters</summary>
+				<form onsubmit={applyRegistryFilters} class="mt-3 flex flex-wrap items-end gap-3 text-[var(--color-ink-muted)]">
+					<label class="flex flex-col gap-1">
+						Version
+						<input type="text" bind:value={versionFilter} maxlength="500" placeholder="Any, latest, or exact version"
+							class="rounded-md border border-[var(--color-line)] bg-[var(--color-surface-2)] px-2 py-1" />
+					</label>
+					<label class="flex flex-col gap-1">
+						Updated since (local time)
+						<input type="datetime-local" step="1" bind:value={updatedSince}
+							class="rounded-md border border-[var(--color-line)] bg-[var(--color-surface-2)] px-2 py-1" />
+					</label>
+					<label class="flex flex-col gap-1">
+						Results per page
+						<input type="number" min="1" max="100" required bind:value={pageSize}
+							class="w-24 rounded-md border border-[var(--color-line)] bg-[var(--color-surface-2)] px-2 py-1" />
+					</label>
+					<label class="flex items-center gap-1.5 self-center">
+						<input type="checkbox" bind:checked={includeDeleted} />
+						Include removed listings
+					</label>
+					<div class="flex gap-2">
+						<button type="submit" class="rounded-md border border-[var(--color-line)] px-2 py-1 font-medium">Apply filters</button>
+						<button type="button" onclick={clearRegistryFilters} class="px-2 py-1 underline">Reset filters</button>
+					</div>
+					<p class="w-full text-xs">Updated-since searches also include removed listings. Removed servers can’t be installed.</p>
+				</form>
+			</details>
+		{/if}
 		{#if activeSource?.install_support === 'manual'}
 			<p class="text-xs text-[var(--color-ink-dim)]">
 				{activeSource.label} is a discovery directory — it has no launch command, so installs open the form pre-filled for you to complete manually.
@@ -502,7 +576,7 @@
 						<button
 							type="button"
 							onclick={() => install(server)}
-							disabled={installing === rowKey(server)}
+							disabled={server.status === 'deleted' || installing === rowKey(server)}
 							class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition active:translate-y-px disabled:opacity-60"
 							style="background-color: var(--color-accent); color: var(--color-accent-ink);"
 						>
@@ -512,6 +586,8 @@
 									<path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8V0C5.4 0 0 5.4 0 12h4z" />
 								</svg>
 								Resolving…
+							{:else if server.status === 'deleted'}
+								Unavailable
 							{:else if server.installable}
 								Install
 							{:else}

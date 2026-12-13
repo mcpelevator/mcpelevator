@@ -282,12 +282,18 @@ export function listCatalog(params: {
 	search?: string;
 	cursor?: string;
 	limit?: number;
+	version?: string;
+	updatedSince?: string;
+	includeDeleted?: boolean;
 }): Promise<CatalogList> {
 	const q = new URLSearchParams();
 	if (params.source) q.set('source', params.source);
 	if (params.search) q.set('search', params.search);
 	if (params.cursor) q.set('cursor', params.cursor);
 	if (params.limit) q.set('limit', String(params.limit));
+	if (params.version) q.set('version', params.version);
+	if (params.updatedSince) q.set('updated_since', params.updatedSince);
+	if (params.includeDeleted !== undefined) q.set('include_deleted', String(params.includeDeleted));
 	const qs = q.toString();
 	return request<CatalogList>(`/catalog/servers${qs ? `?${qs}` : ''}`);
 }

@@ -11,6 +11,8 @@ a catalog endpoint: the SPA posts a resolved draft to ``POST /api/servers`` (wit
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlmodel import Session
@@ -19,6 +21,7 @@ from app.api.schemas import CatalogDetail, CatalogList, CatalogSource, CatalogVe
 from app.catalog import registry, repository
 from app.catalog.base import CatalogUpstreamError, Source
 from app.catalog.contributed import CatalogPackage
+from app.catalog.mcptc import McpTcSource
 from app.db import get_session
 from app.registry import settings as runtime_settings
 
@@ -85,6 +88,12 @@ async def list_catalog_servers(
     search: str | None = Query(None),
     cursor: str | None = Query(None),
     limit: int | None = Query(None, ge=1, le=100),
+    version: str | None = Query(None, max_length=500),
+    updated_since: str | None = Query(
+        None, pattern=r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$",
+        max_length=64,
+    ),
+    include_deleted: bool | None = Query(None),
     session: Session = Depends(get_session),
 ):
     """
@@ -99,10 +108,26 @@ async def list_catalog_servers(
     Returns:
     	CatalogList: The servers for the selected source and the next pagination cursor, if any.
     """
+    if updated_since is not None:
+        try:
+            datetime.fromisoformat(updated_since.replace("z", "Z"))
+        except ValueError as exc:
+            raise HTTPException(422, detail="updated_since must be a valid RFC 3339 timestamp") from exc
+
     try:
-        data = await src.list_servers(
-            request.app.state.http, search=search, cursor=cursor, limit=limit
-        )
+        if isinstance(src, McpTcSource):
+            if len(search or "") > 500 or len(cursor or "") > 2000:
+                raise HTTPException(422, detail="search or cursor exceeds the registry's maximum length")
+            data = await src.list_servers(
+                request.app.state.http, search=search, cursor=cursor, limit=limit,
+                version=version, updated_since=updated_since, include_deleted=include_deleted,
+            )
+        else:
+            if any(v is not None for v in (version, updated_since, include_deleted)):
+                raise HTTPException(400, detail="the selected source does not support registry filters")
+            data = await src.list_servers(
+                request.app.state.http, search=search, cursor=cursor, limit=limit
+            )
     except httpx.HTTPStatusError as exc:
         # A list endpoint shouldn't 404, but guard anyway so a bad upstream status
         # surfaces as 503 rather than an uncaught 500 (mirrors get_catalog_server).
