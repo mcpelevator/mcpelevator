@@ -106,4 +106,9 @@ class McpTcSource:
         ):
             raise base.CatalogUpstreamError("registry returned a different server or version")
         detail["server"]["web_url"] = _listing_url(data)
+        if any(draft["installable"] and draft["version"] in (None, "latest") for draft in detail["drafts"]):
+            detail["notes"].append(
+                "At least one package has no specific version in mcp.tc. The catalog version does not pin "
+                "that package; review the package reference in the launch command before starting."
+            )
         return detail
