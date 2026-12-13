@@ -843,6 +843,13 @@ resolves a chosen server into a launch spec you review and install — no hand-t
   [glama.ai/settings/api-keys](https://glama.ai/settings/api-keys), set
   `MCPE_GLAMA_API_KEY`, and restart. Its data license requires a Glama credit on the page
   and a link from each listing to its Glama page, which the browse view shows.
+- **[mcp.tc](https://mcp.tc/docs/api)** — an independent directory with no API key.
+  Choose **Add server → Catalog → mcp.tc**. Search by name, title, slug, or vendor,
+  and open **Registry filters** to choose a version (`latest` or an exact version),
+  an updated-since time, whether to show removed listings, and a page size (1–100).
+  Updated-since queries also include removals. Removed listings are never installable.
+  Supported packages and direct endpoints go through the normal install review;
+  other entries link to their listing for manual setup.
 
 **Filter by type** — narrow the browse list to one or more package/registry types (`npm`,
 `pypi`, `oci`, `nuget`, `mcpb`, `remote`) with the type chips. A server that publishes a
@@ -857,11 +864,13 @@ so the SPA stays same-origin;
 installing posts the reviewed draft to `POST /api/servers` tagged `source=catalog:<id>`.
 
 The MCP Registry promises no uptime and asks consumers to sync about hourly and keep their
-own copy, so mcpelevator does: a background task mirrors each directory into
+own copy, so mcpelevator does: a background task mirrors the official registry and Glama into
 `<data_dir>/catalog-mirror.db` (the registry hourly and incrementally, Glama daily). Once a directory has synced, browsing and search read the local copy and keep
 working when the upstream is down. Until then, and for anything the mirror doesn't hold
 (an older version, say), requests go live, and a failed one falls back to the last good
 answer it cached. The file is a cache: delete it and the next sync rebuilds it.
+mcp.tc browse queries go to its live API with a short per-query cache; version and
+install detail are resolved live. The Catalog does not submit listings to mcp.tc.
 
 Adding another directory is a small plugin: one `Source` module + one line in the source
 registry — see [`backend/app/catalog/README.md`](backend/app/catalog/README.md).
