@@ -841,6 +841,7 @@ class CatalogSource(BaseModel):
     # Set when the directory's license requires a visible credit: the SPA shows it on
     # the page and links each listing (its web_url) back to the directory.
     attribution_url: Optional[str] = None
+    registry_filters: bool = False
 
 
 class CatalogServer(BaseModel):
