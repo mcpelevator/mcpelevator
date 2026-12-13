@@ -577,7 +577,7 @@ def test_glama_is_hidden_without_a_key(monkeypatch):
     with TestClient(app) as c:
         ids = [s["id"] for s in c.get("/api/catalog/sources", headers=LOOPBACK).json()]
         r = c.get("/api/catalog/servers", params={"source": "glama"}, headers=LOOPBACK)
-    assert ids == ["official"]
+    assert ids == ["official", "mcptc"]
     assert r.status_code == 400  # same as any unknown source
     assert calls == []
     assert registry.SOURCES["glama"] not in registry.enabled_sources()  # and never synced
@@ -617,3 +617,85 @@ async def test_turning_the_mirror_off_stops_serving_the_old_copy(monkeypatch, mi
         await src.list_servers(http, search=None, cursor=None, limit=10)
         assert await mirror.get("official", "io.a/alpha") is None
     assert calls  # went live instead of reading the leftover copy
+
+
+def _mcptc_entry(*, deleted=False):
+    return {
+        "server": {
+            **_OFFICIAL_DETAIL["server"],
+            "name": "tc.mcp/memory",
+            "remotes": [{"type": "streamable-http", "url": "https://example.com/mcp"}],
+        },
+        "_meta": {"tc.mcp/listing": {"slug": "memory", "status": "deleted" if deleted else "active"}},
+    }
+
+
+def test_mcptc_filters_versions_and_tombstones(monkeypatch):
+    active = _mcptc_entry()
+    deleted = _mcptc_entry(deleted=True)
+    sent = []
+
+    async def fake(http, url, params, headers=None):
+        assert url.startswith("https://mcp.tc/v0.1/servers")
+        assert not headers
+        sent.append((url, params))
+        if "/versions/" in url:
+            return deleted if url.endswith("/latest") else active
+        if url.endswith("/versions"):
+            return {"servers": [active]}
+        if params["include_deleted"]:
+            return {"servers": [deleted], "metadata": {"nextCursor": "opaque+/="}}
+        return {"servers": [active], "metadata": {}}
+
+    monkeypatch.setattr(base, "get_json", fake)
+    with TestClient(app) as client:
+        sources = client.get("/api/catalog/sources", headers=LOOPBACK).json()
+        assert [s["id"] for s in sources if s["registry_filters"]] == ["mcptc"]
+        query = {
+            "source": "mcptc", "search": "memory tools", "cursor": "prior+/=",
+            "limit": 7, "version": "1.0.0", "updated_since": "2026-10-01T00:00:00Z",
+            "include_deleted": True,
+        }
+        result = client.get("/api/catalog/servers", headers=LOOPBACK, params=query)
+        assert result.status_code == 200, result.text
+        assert result.json()["next_cursor"] == "opaque+/="
+        assert result.json()["servers"][0]["status"] == "deleted"
+        assert result.json()["servers"][0]["installable"] is False
+        assert sent[0][1] == {k: v for k, v in query.items() if k != "source"}
+
+        # Same search and cursor, but different flags: must not reuse the first cache entry.
+        result = client.get("/api/catalog/servers", headers=LOOPBACK,
+                            params={**query, "include_deleted": False})
+        assert result.json()["servers"][0]["status"] == "active"
+        assert result.json()["servers"][0]["source"] == "mcptc"
+
+        detail = {"source": "mcptc", "id": "tc.mcp/memory"}
+        versions = client.get("/api/catalog/server/versions", headers=LOOPBACK, params=detail)
+        assert versions.json() == {"versions": ["1.0.0"]}
+        resolved = client.get("/api/catalog/server", headers=LOOPBACK,
+                              params={**detail, "version": "1.0.0"}).json()
+        assert sent[-1] == ("https://mcp.tc/v0.1/servers/tc.mcp%2Fmemory/versions/1.0.0",
+                            {"include_deleted": True})
+        assert resolved["source"] == "mcptc"
+        assert resolved["remotes"][0]["url"] == "https://example.com/mcp"
+        assert "@me/memory@1.0.0" in resolved["drafts"][0]["args"]
+
+        removed = client.get("/api/catalog/server", headers=LOOPBACK, params=detail).json()
+        assert removed["server"]["status"] == "deleted"
+        assert not removed["remotes"] and not removed["drafts"][0]["installable"]
+        assert not removed["drafts"][0]["command"]
+
+
+@pytest.mark.parametrize("params, status", [
+    ({"source": "mcptc", "updated_since": "2026-02-30T00:00:00Z"}, 422),
+    ({"source": "mcptc", "updated_since": "2026-12-01T03:21:45"}, 422),
+    ({"source": "mcptc", "limit": 101}, 422),
+    ({"source": "mcptc", "search": "x" * 501}, 422),
+    ({"source": "mcptc", "cursor": "x" * 2001}, 422),
+    ({"source": "official", "include_deleted": True}, 400),
+])
+def test_catalog_filter_validation(monkeypatch, params, status):
+    calls = _stub(monkeypatch, {})
+    with TestClient(app) as client:
+        assert client.get("/api/catalog/servers", params=params, headers=LOOPBACK).status_code == status
+    assert not calls

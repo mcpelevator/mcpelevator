@@ -64,9 +64,9 @@ def source_ids(client):
 
 
 def test_approved_catalog_is_appended_after_existing_sources(client, mount):
-    assert source_ids(client) == ["official", "glama"]
+    assert source_ids(client) == ["official", "glama", "mcptc"]
     approve(client)
-    assert source_ids(client) == ["official", "glama", SOURCE]
+    assert source_ids(client) == ["official", "glama", "mcptc", SOURCE]
 
 
 def test_catalog_and_setup_approvals_are_independent(client, mount):
@@ -85,10 +85,10 @@ def test_catalog_and_setup_approvals_are_independent(client, mount):
     assert client.put(approval, json=wrong_grant).status_code == 409
     for plugin_id, pin in pins.items():
         assert client.put(f"{PLUGINS}/{plugin_id}/approval", json=pin).status_code == 204
-    assert source_ids(client) == ["official", "glama", SOURCE]
+    assert source_ids(client) == ["official", "glama", "mcptc", SOURCE]
 
     assert client.delete(f"{PLUGINS}/org.example/handbook/approval").status_code == 204
-    assert source_ids(client) == ["official", "glama"]
+    assert source_ids(client) == ["official", "glama", "mcptc"]
     assert [r["name"] for r in client.get(PLUGINS).json() if r["enabled"]] == ["desktop"]
 
 
@@ -102,7 +102,7 @@ def test_duplicate_contribution_cannot_replace_an_approved_source(client, mount)
         json={"digest": row["digest"], "grants": row["grants"]},
     )
     assert response.status_code == 409
-    assert source_ids(client) == ["official", "glama", SOURCE]
+    assert source_ids(client) == ["official", "glama", "mcptc", SOURCE]
 
 
 @pytest.fixture
@@ -296,7 +296,7 @@ def test_catalog_redirect_cannot_move_its_binding(client, mount, token, director
 def test_reapproval_cannot_use_a_previous_digest_binding(client, mount, token, directory):
     approve(client)
     mount.write_text(mount.read_text() + "\n")
-    assert source_ids(client) == ["official", "glama"]
+    assert source_ids(client) == ["official", "glama", "mcptc"]
     approve(client)
 
     async def upstream(request):
