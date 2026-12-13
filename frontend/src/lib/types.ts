@@ -472,6 +472,8 @@ export interface HealthResponse {
 /** An upstream directory we can browse. `auto` derives a runnable command;
  * `manual` is discovery-only (the operator fills in the command). */
 export interface CatalogSource {
+	/** Supports registry-native version, timestamp, removal, and page-size controls. */
+	registry_filters?: boolean;
 	id: string;
 	label: string;
 	install_support: 'auto' | 'manual';
