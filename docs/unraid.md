@@ -10,7 +10,7 @@ Desktop, VS Code, and Gemini CLI work with the LAN URL directly.)
 The published image is multi-arch (`amd64` + `arm64`) and batteries-included — Node/npx
 and Python/uv are preinstalled, so `npx`/`uvx` MCP servers run with zero extra setup.
 
-- **Image:** `ghcr.io/pacnpal/mcpelevator:latest`
+- **Image:** `ghcr.io/mcpelevator/mcpelevator:latest`
 - **Template:** [`mcpelevator.xml` in pacnpal/unraid-templates](https://github.com/pacnpal/unraid-templates/blob/main/mcpelevator.xml)
 
 ## Install
@@ -21,10 +21,11 @@ Search for **mcpelevator** in the **Apps** tab and click **Install**. The templa
 defaults are the recommended setup; review them against the table below and hit
 **Apply**.
 
-### Option B — manual template (before/without CA listing)
+### Option B — manual template (fresh installs only)
 
-Unraid 6.10 removed the old "Template repositories" field, so place the XML on the
-flash drive yourself:
+If Community Applications is unavailable, you can install from the XML. Do not
+run this download over an existing `my-mcpelevator.xml`: Unraid may store your
+custom container settings there. For an existing container, see [Updating](#updating).
 
 1. From a terminal on the box (SSH or the web terminal), download the template into
    dockerMan's user-templates folder:
@@ -194,11 +195,22 @@ checkouts to that user. Setup scripts can no longer `apt-get install`; put those
 
 ## Updating
 
-The template tracks `ghcr.io/pacnpal/mcpelevator:latest`. Unraid's built-in update check
-(**Docker → Check for Updates**) picks up new releases; apply the update and the
-reconciler restarts your enabled servers automatically. Pin a specific version by
-changing the repository tag (e.g. `ghcr.io/pacnpal/mcpelevator:1.1.0`) — published tags
-are listed on the [GHCR package page](https://github.com/pacnpal/mcpelevator/pkgs/container/mcpelevator).
+The current Community Applications template uses `ghcr.io/mcpelevator/mcpelevator:latest`.
+For a fresh install that previously failed to pull this image, retry with the
+same template. For an existing container already using the organization image,
+use **Docker → Check for Updates** as usual.
+
+If you installed before the move to the organization, the container may still
+have the old `ghcr.io/pacnpal/mcpelevator` image saved. Back up your appdata
+before upgrading. In Unraid, open **Docker → mcpelevator → Edit** and check
+**Repository**. If it still uses the old namespace, change only that field to
+`ghcr.io/mcpelevator/mcpelevator:latest` (or a specific published tag) and apply.
+Keep the existing `/data` mapping and all other settings. There's no need to
+delete appdata or re-download the template.
+
+To pin a version, use an exact tag such as `ghcr.io/mcpelevator/mcpelevator:2.0.4`.
+See the [GHCR package page](https://github.com/mcpelevator/mcpelevator/pkgs/container/mcpelevator)
+for published tags.
 
 ## Backup
 
