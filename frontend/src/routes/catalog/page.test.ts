@@ -40,6 +40,7 @@ afterEach(() => {
 });
 
 function render() {
+	let nextSearchError = false;
 	const requests: URL[] = [];
 	vi.stubGlobal('fetch', async (path: string) => {
 		const url = new URL(path, window.location.origin);
@@ -50,6 +51,10 @@ function render() {
 				return Response.json(sources);
 			case '/api/catalog/servers': {
 				requests.push(url);
+				if (nextSearchError) {
+					nextSearchError = false;
+					return Response.json({ detail: 'Directory unavailable' }, { status: 503 });
+				}
 				if (url.searchParams.get('source') === 'mcptc') {
 					const pageTwo = url.searchParams.has('cursor');
 					return Response.json({
@@ -82,6 +87,7 @@ function render() {
 	component = mount(Catalog, { target });
 	return {
 		requests, target,
+		failNextSearch: () => { nextSearchError = true; },
 		titles: () => Array.from(target.querySelectorAll('h3'), (title) => title.textContent?.trim()),
 		button: (selector: string, label: string) =>
 			Array.from(target.querySelectorAll<HTMLButtonElement>(selector))
@@ -142,12 +148,23 @@ it('applies mcp.tc filters, keeps the applied filters on next page, and disables
 	await vi.waitFor(() => expect(view.titles()).toContain('Next server'));
 	expect(Object.fromEntries(view.requests.at(-1)!.searchParams)).toEqual({ ...expected, cursor: 'next+/=' });
 
+	// Even an invalid unsaved page size must not affect an ordinary search or retry.
+	edit('details input[type=number]', '101');
+	view.failNextSearch();
+	edit('input[type=search]', 'DeepWiki');
+	await vi.waitFor(() => expect(view.button('button', 'Retry')).toBeDefined());
+	const keywordQuery = { ...expected, search: 'DeepWiki' };
+	expect(Object.fromEntries(view.requests.at(-1)!.searchParams)).toEqual(keywordQuery);
+	view.button('button', 'Retry')?.click();
+	await vi.waitFor(() => expect(view.titles()).toEqual(['Former server']));
+	expect(Object.fromEntries(view.requests.at(-1)!.searchParams)).toEqual(keywordQuery);
+
 	view.button('button', 'Reset filters')?.click();
 	await vi.waitFor(() => expect(Object.fromEntries(view.requests.at(-1)!.searchParams)).toEqual({
-		source: 'mcptc', limit: '30'
+		source: 'mcptc', limit: '30', search: 'DeepWiki'
 	}));
 	view.button('[role=tab]', 'MCP Registry')?.click();
 	await vi.waitFor(() => expect(Object.fromEntries(view.requests.at(-1)!.searchParams)).toEqual({
-		source: 'official'
+		source: 'official', search: 'DeepWiki'
 	}));
 });

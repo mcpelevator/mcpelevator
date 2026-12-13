@@ -20,26 +20,35 @@
 
 	// ---- Browse state ---------------------------------------------------------
 	let search = $state('');
+	const DEFAULT_REGISTRY_PAGE_SIZE = 30;
+	type RegistryFilters = Pick<
+		Parameters<typeof listCatalog>[0],
+		'version' | 'updatedSince' | 'includeDeleted' | 'limit'
+	>;
 	let versionFilter = $state('');
 	let updatedSince = $state('');
 	let includeDeleted = $state(false);
-	let pageSize = $state(30);
+	let pageSize = $state(DEFAULT_REGISTRY_PAGE_SIZE);
+	// The form is a draft. Keyword searches and retries only use the last applied
+	// filters, so they cannot submit incomplete or out-of-range input.
+	let appliedRegistryFilters: RegistryFilters = { limit: DEFAULT_REGISTRY_PAGE_SIZE };
 
-	function browseQuery(cursor?: string): Parameters<typeof listCatalog>[0] {
-		const query: Parameters<typeof listCatalog>[0] = { source, search: search.trim() || undefined };
-		if (cursor) query.cursor = cursor;
-		if (!activeSource?.registry_filters) return query;
+	function browseQuery(): Parameters<typeof listCatalog>[0] {
 		return {
-			...query,
-			version: versionFilter.trim() || undefined,
-			updatedSince: updatedSince ? new Date(updatedSince).toISOString() : undefined,
-			includeDeleted: includeDeleted || undefined,
-			limit: pageSize
+			source,
+			search: search.trim() || undefined,
+			...(activeSource?.registry_filters ? appliedRegistryFilters : {})
 		};
 	}
 
 	function applyRegistryFilters(event: SubmitEvent) {
 		event.preventDefault();
+		appliedRegistryFilters = {
+			version: versionFilter.trim() || undefined,
+			updatedSince: updatedSince ? new Date(updatedSince).toISOString() : undefined,
+			includeDeleted: includeDeleted || undefined,
+			limit: pageSize
+		};
 		clearTimeout(searchTimer);
 		void runSearch();
 	}
@@ -48,7 +57,8 @@
 		versionFilter = '';
 		updatedSince = '';
 		includeDeleted = false;
-		pageSize = 30;
+		pageSize = DEFAULT_REGISTRY_PAGE_SIZE;
+		appliedRegistryFilters = { limit: DEFAULT_REGISTRY_PAGE_SIZE };
 		clearTimeout(searchTimer);
 		void runSearch();
 	}
