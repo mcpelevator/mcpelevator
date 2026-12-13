@@ -699,3 +699,31 @@ def test_catalog_filter_validation(monkeypatch, params, status):
     with TestClient(app) as client:
         assert client.get("/api/catalog/servers", params=params, headers=LOOPBACK).status_code == status
     assert not calls
+
+
+@pytest.mark.parametrize("package_version", [None, "latest", "1.0.0"])
+def test_mcptc_distinguishes_catalog_version_from_package_version(monkeypatch, package_version):
+    entry = _mcptc_entry()
+    entry["server"]["version"] = "2.2.3"
+    package = dict(entry["server"]["packages"][0])
+    if package_version is None:
+        package.pop("version")
+    else:
+        package["version"] = package_version
+    entry["server"]["packages"] = [package]
+    _stub(monkeypatch, {"mcp.tc/v0.1/servers/tc.mcp%2Fmemory/versions/2.2.3": entry})
+
+    with TestClient(app) as client:
+        result = client.get("/api/catalog/server", headers=LOOPBACK,
+                            params={"source": "mcptc", "id": "tc.mcp/memory", "version": "2.2.3"})
+    assert result.status_code == 200, result.text
+    detail = result.json()
+    assert detail["server"]["version"] == "2.2.3"
+    draft = detail["drafts"][0]
+    assert draft["installable"]
+    if package_version in (None, "latest"):
+        assert draft["args"] == ["-y", "@me/memory"]
+        assert any("catalog version does not pin" in note for note in detail["notes"])
+    else:
+        assert draft["args"] == ["-y", "@me/memory@1.0.0"]
+        assert detail["notes"] == []
