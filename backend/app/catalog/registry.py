@@ -12,11 +12,13 @@ from app.catalog.base import Source
 from app.catalog.contributed import CatalogPackage, approved_sources
 from app.catalog.glama import GlamaSource
 from app.catalog.official import OfficialSource
+from app.catalog.mcptc import McpTcSource
 
 # Order is the display order in the browse UI; the first is the default source.
 _SOURCES: list[Source] = [
     OfficialSource(),
     GlamaSource(),
+    McpTcSource(),
 ]
 
 SOURCES: dict[str, Source] = {s.id: s for s in _SOURCES}
@@ -36,12 +38,12 @@ def get_source(source_id: str, session: Session) -> Source | CatalogPackage | No
     return next((item for item in approved_sources(session) if item.id == source_id), None)
 
 
-def source_list(session: Session) -> list[dict[str, str | None]]:
+def source_list(session: Session) -> list[dict[str, str | bool | None]]:
     """
     Return the catalog source descriptors used by the browse view.
     
     Returns:
-        list[dict[str, str | None]]: A list of source descriptors containing each source's
+        list[dict[str, str | bool | None]]: A list of source descriptors containing each source's
         ``id``, ``label``, ``install_support`` and ``attribution_url`` values.
     """
     return [
@@ -50,6 +52,7 @@ def source_list(session: Session) -> list[dict[str, str | None]]:
             "label": s.label,
             "install_support": s.install_support,
             "attribution_url": s.attribution_url,
+            "registry_filters": isinstance(s, McpTcSource),
         }
         for s in [*enabled_sources(), *approved_sources(session)]
     ]

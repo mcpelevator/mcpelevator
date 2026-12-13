@@ -10,7 +10,7 @@ A catalog request resolves an upstream document into a deterministic, reviewable
 `POST /api/servers` like any other server, tagged with `source="catalog:<id>"`.
 
 Built-in directory data is cached. `mirror.py` keeps a local copy
-of each built-in directory in `<data_dir>/catalog-mirror.db`, synced in the background on its
+of the official registry and Glama in `<data_dir>/catalog-mirror.db`, synced in the background on its
 source's `mirror_interval()`, because the MCP Registry promises no uptime and asks
 consumers to sync about hourly. Once a source has finished one full sync, its list and
 detail views read the copy; otherwise they go live, and `base.cached` serves the last good
@@ -24,13 +24,14 @@ answer when a live fetch fails.
 | `mapping.py` | **Pure** launch-spec core for *package-based* registries: `package_draft()` turns a `server.json` package (npm/pypi/…) into a draft. No I/O, no clocks — same input → same output. |
 | `official.py` | `OfficialSource` — the MCP Registry (`registry.modelcontextprotocol.io`). Auto-install. |
 | `glama.py` | `GlamaSource` — the Glama directory. Discovery-only (no launch spec ⇒ manual scaffold). Disabled until `MCPE_GLAMA_API_KEY` is set. |
+| `mcptc.py` | `McpTcSource` — the keyless mcp.tc registry. Live search with native filters and cursor paging, version lookup and reviewable drafts. |
 | `contributed.py` | Discovers approved `catalog.source@1` manifests and fetches normalized pages and drafts from the pinned directory. |
 | `mirror.py` | The local copy of every directory: background sync (`run_forever`), and the reads (`list_page`, `get`) sources try before going live. |
 | `repository.py` | Not a directory: resolves a pasted GitHub repository URL into a source-repository draft (`repo_url`, detected `post_clone_script` and start command) for `GET /api/catalog/repository`. Pure mapping + raw-file fetches built from validated parts. |
 | `registry.py` | **SSOT**: the list of available sources. The only place that enumerates them. |
 
 The API (`app/api/catalog.py`) and the SPA (`/catalog`) read from `registry.py`; they
-never name a source. The normalized response shapes live once in `app/api/schemas.py`
+use its sources and capability descriptors. The normalized response shapes live once in `app/api/schemas.py`
 (`CatalogServer`, `CatalogList`, `CatalogVersions`, `CatalogDraft`, `CatalogDetail`,
 `CatalogRemote`, `CatalogSource`). The endpoints are `GET /api/catalog/sources`,
 `/api/catalog/servers`, `/api/catalog/server`, and `/api/catalog/server/versions`.
@@ -38,7 +39,12 @@ never name a source. The normalized response shapes live once in `app/api/schema
 The catalog sorts the loaded cards by the source's available signals. Glama's
 `qualityScore` supplies the optional `quality_score` (0–5). Active, installable entries
 come first when there is no score, as in the MCP Registry. Display names break ties.
-The directory still controls which results each cursor loads.
+The directory still controls which results each cursor loads. For sources marked
+`registry_filters`, browse also accepts `version`, `updated_since` (RFC 3339),
+and `include_deleted`; along with `search`, `cursor` and `limit` these cover every
+[mcp.tc registry list query parameter](https://mcp.tc/docs/api#registry-compatible-api).
+Carry the same filters when using a cursor. This is the read-only discovery and
+review flow, not a proxy for the directory's submission, embed, or feed endpoints.
 
 ## The `Source` contract
 
