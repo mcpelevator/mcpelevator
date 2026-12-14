@@ -289,3 +289,11 @@ def test_permission_errors_get_no_hint_when_off():
 
     lines = ["[mcpelevator] attempt 1/1: setup", "PermissionError: [Errno 13] Permission denied"]
     assert startup_hint(lines, "command", setup_failed=True) is None
+
+
+def test_permission_hint_only_for_runners_that_drop(child_uid):
+    from app.supervisor.hints import startup_hint
+
+    lines = ["[mcpelevator] attempt 1/1: bridge", "Error: EACCES: permission denied, open '/x'"]
+    assert startup_hint(lines, "command")
+    assert startup_hint(lines, "docker") is None

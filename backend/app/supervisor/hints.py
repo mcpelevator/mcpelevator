@@ -20,6 +20,7 @@ import re
 from typing import Callable, Iterable, Optional, Sequence
 
 from app.runners import child_user
+from app.runners.cache import has_cache
 from app.runners.uvx import is_uv_launcher, pin_insert_index
 
 # The mcp 2.0 Python SDK import break, matched by known removed-symbol/module
@@ -179,7 +180,9 @@ def _child_user_hint(
     evidence: Sequence[str] = (),
 ) -> str:
     who = child_user.ids()
-    if who is None:
+    # Only npx/uvx/command children drop (the ones with a server cache); a docker
+    # container's user and a remote upstream are untouched by MCPE_CHILD_UID.
+    if who is None or not has_cache(runner):
         return ""
     where = "the setup script" if setup_failed else "the server"
     return (
