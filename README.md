@@ -238,8 +238,9 @@ The checkout and build run under `MCPE_REPO_BUILD_TIMEOUT_S` (15 minutes by defa
 than the start timeout, and show as the **checkout** startup phase with their output in the
 server's logs. Editing any of the three fields restarts the server (rebuilding when the
 commit or script changed); deleting the server deletes its checkout. Like setup scripts,
-the post-clone script runs as the mcpelevator process user with the server's environment,
-so it is gated by the same local-runner permission. Private repositories work with
+the post-clone script runs as the mcpelevator process user (or as `MCPE_CHILD_UID` when
+that is set) with the server's environment, so it is gated by the same local-runner
+permission. Private repositories work with
 credentials in the URL (`https://<token>@github.com/…`, stored as plain config like `env`)
 or an SSH key available to the process user. The image ships the SSH client; in Docker,
 mount the key and a `known_hosts` entry for the host into the container user's `~/.ssh`
@@ -249,7 +250,8 @@ mount the key and a `known_hosts` entry for the host into the container user's `
 
 `setup_script` is optional and supported only by the `npx`, `uvx`, and `command`
 local runners. Before every startup attempt, mcpelevator runs it with
-`/bin/sh -e -c` as the mcpelevator process user, using the local MCP child's initial
+`/bin/sh -e -c` as the mcpelevator process user (or as `MCPE_CHILD_UID` when that is
+set), using the local MCP child's initial
 effective environment and working directory. Files and other external effects persist
 according to where the script writes them. Shell-local changes such as `export`, `cd`,
 and aliases end with the setup shell and do not carry into the MCP child. Scripts must
@@ -259,7 +261,12 @@ local setup process.
 The script is stored as plain server configuration, and its combined stdout/stderr goes
 to the authenticated server logs. Treat both the script and its output as sensitive.
 The official container currently runs as root, so setup scripts in that container do
-too. Across a container replacement, only mounted or otherwise persistent paths and
+too, unless `MCPE_CHILD_UID` is set. Then they run as that user and can't write
+root-owned paths: `npm install -g` into `/usr/local`, `pip install` into the app's own
+Python environment, `apt-get install`, or files in the default working directory
+`/app/backend`. Install into `$HOME` or the server's cache directory instead, and put
+Debian packages in `MCPE_APT_PACKAGES`. A failed start that logged a permission error
+says so in its hint. Across a container replacement, only mounted or otherwise persistent paths and
 package caches configured on those paths survive. `MCPE_APT_PACKAGES` is different: it
 is global container bootstrap for extra Debian packages before mcpelevator starts, not
 per-server setup.

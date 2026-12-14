@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from typing import Callable, Iterable, Optional, Sequence
 
+from app.runners import child_user
+from app.runners.cache import has_cache
 from app.runners.uvx import is_uv_launcher, pin_insert_index
 
 # The mcp 2.0 Python SDK import break, matched by known removed-symbol/module
@@ -160,6 +162,38 @@ def _playwright_hint(
     )
 
 
+# A setup script or server refused a write. Only a hint while MCPE_CHILD_UID is on: then
+# the child runs as that user, and root-owned paths in the image (/usr/local for npm -g,
+# the app's Python environment, the default working directory /app/backend) are exactly
+# what it can no longer write. Off, a permission error has too many causes to name one.
+_PERMISSION_DENIED = re.compile(
+    r"\bEACCES\b|Permission denied|PermissionError|\[Errno 13\]"
+)
+
+
+def _child_user_hint(
+    runner: str,
+    setup_failed: bool,
+    command: str,
+    args: Sequence[str],
+    pinned: bool,
+    evidence: Sequence[str] = (),
+) -> str:
+    who = child_user.ids()
+    # Only npx/uvx/command children drop (the ones with a server cache); a docker
+    # container's user and a remote upstream are untouched by MCPE_CHILD_UID.
+    if who is None or not has_cache(runner):
+        return ""
+    where = "the setup script" if setup_failed else "the server"
+    return (
+        f"{where} hit a permission error while running as MCPE_CHILD_UID {who[0]}. "
+        "That user can't write root-owned paths such as /usr/local (npm install -g), "
+        "the app's Python environment (pip install) or the default working directory "
+        "/app/backend. Install into $HOME or the server's cache ($XDG_CACHE_HOME) instead, "
+        "put Debian packages in MCPE_APT_PACKAGES, or unset MCPE_CHILD_UID to run as root"
+    )
+
+
 # (signature, (runner, setup_failed, command, args, pinned, evidence) -> hint) — first
 # match over the log tail wins; ``evidence`` is the lines it matched. Hints see the
 # launch shape and current pin state so a recommendation is only ever an action the
@@ -170,6 +204,9 @@ _SIGNATURES: list[
 ] = [
     (_MCP2_IMPORT, _mcp2_hint),
     (_PLAYWRIGHT_BROWSER, _playwright_hint),
+    # Last: a specific signature above names the real remedy, and this one is
+    # empty (no hint) unless MCPE_CHILD_UID is on.
+    (_PERMISSION_DENIED, _child_user_hint),
 ]
 
 # Failures repeat per attempt, so the signature is always near the end; a
@@ -232,5 +269,5 @@ def startup_hint(
     for pattern, hint in _SIGNATURES:
         evidence = [line for line in relevant if pattern.search(line)]
         if evidence:
-            return hint(runner, setup_failed, command, args, pinned, evidence)
+            return hint(runner, setup_failed, command, args, pinned, evidence) or None
     return None
