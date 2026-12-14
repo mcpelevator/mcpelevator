@@ -269,3 +269,23 @@ async def test_account_setup_commands_drop_too(child_uid, tmp_path, monkeypatch)
     with pytest.raises(Exception):
         await desktop.run(["git", "rev-parse", "HEAD"])
     assert spawned[0][0] == child_user.SETPRIV and spawned[0][-3:] == ("git", "rev-parse", "HEAD")
+
+
+def test_permission_errors_hint_at_the_child_user(child_uid):
+    from app.supervisor.hints import startup_hint
+
+    lines = [
+        "[mcpelevator] attempt 1/1: setup",
+        "npm error code EACCES",
+        "npm error path /usr/local/lib/node_modules",
+    ]
+    hint = startup_hint(lines, "npx", setup_failed=True)
+    assert hint and "MCPE_CHILD_UID 99" in hint and hint.startswith("the setup script")
+    assert "MCPE_APT_PACKAGES" in hint
+
+
+def test_permission_errors_get_no_hint_when_off():
+    from app.supervisor.hints import startup_hint
+
+    lines = ["[mcpelevator] attempt 1/1: setup", "PermissionError: [Errno 13] Permission denied"]
+    assert startup_hint(lines, "command", setup_failed=True) is None
