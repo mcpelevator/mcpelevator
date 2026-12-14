@@ -143,7 +143,9 @@ def test_prepare_hides_the_data_dir_and_hands_over_child_dirs(child_uid, tmp_pat
     assert mode(data / "oauth") & 0o077 == 0
     for private in ("", "env.key", "oauth", "mcpelevator.db"):
         assert owners[str(data / private).rstrip("/")] == (0, 0)
-    for child_owned in ("cache", "cache/s1", "cache/s1/model.bin", "repos", ".npm-cache"):
+    for child_owned in (
+        "cache", "cache/s1", "cache/s1/model.bin", "repos", ".npm-cache", "workspaces",
+    ):
         assert owners[str(data / child_owned)] == (99, 100)
     assert (data / "repos").is_dir() and (data / ".npm-cache").is_dir()
 
@@ -210,9 +212,14 @@ def test_prepare_skips_the_walk_until_something_changes(child_uid, tmp_path, mon
         return owned
 
     assert str(data / "cache" / "s1") in walked()
-    # Nothing changed: the roots are re-owned, their contents aren't walked again.
+    # Nothing changed: the roots are re-owned, their contents aren't walked again,
+    # except the hand-provisioned plugin workspaces, which every boot hands over.
+    notebook = data / "workspaces" / "org.example/studio" / "srv" / "0" / "notebook.sqlite"
+    notebook.parent.mkdir(parents=True)
+    notebook.write_text("")
     again = walked()
     assert str(data / "cache") in again and str(data / "cache" / "s1") not in again
+    assert str(notebook) in again
     # Turning the option off forgets the walk, so turning it back on walks again.
     monkeypatch.delenv("MCPE_CHILD_UID")
     get_settings.cache_clear()
@@ -297,3 +304,60 @@ def test_permission_hint_only_for_runners_that_drop(child_uid):
     lines = ["[mcpelevator] attempt 1/1: bridge", "Error: EACCES: permission denied, open '/x'"]
     assert startup_hint(lines, "command")
     assert startup_hint(lines, "docker") is None
+
+async def test_plugin_workers_drop_too(child_uid, monkeypatch):
+    """Authoring workers run the plugin author's code: third-party, like a server."""
+    from types import SimpleNamespace
+
+    from app.plugins import worker
+
+    spawned: list[tuple] = []
+    owned: list = []
+
+    async def refuse(*argv, **kwargs):
+        spawned.append((argv, kwargs))
+        raise OSError("not spawned in this test")
+
+    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec", refuse)
+    monkeypatch.setattr(child_user, "own", owned.append)
+    author = SimpleNamespace(runtime="python", source="print('hi')")
+    with pytest.raises(OSError):
+        await worker.invoke(author, None, {}, None, request_id="probe")
+    (argv, kwargs), = spawned
+    assert argv[0] == child_user.SETPRIV and "--reuid=99" in argv
+    assert argv[-1] == "print('hi')" and kwargs["env"] == {}
+    assert [str(path) for path in owned] == [kwargs["cwd"]]
+
+
+async def test_plugin_workers_unchanged_when_off(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.plugins import worker
+
+    spawned: list[tuple] = []
+
+    async def refuse(*argv, **kwargs):
+        spawned.append(argv)
+        raise OSError("not spawned in this test")
+
+    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec", refuse)
+    with pytest.raises(OSError):
+        await worker.invoke(SimpleNamespace(runtime="python", source="x"), None, {}, None, request_id="p")
+    assert spawned[0][0] != child_user.SETPRIV and spawned[0][-1] == "x"
+
+
+def test_publication_runtime_keeps_the_child_ids(child_uid):
+    """Its minimal env drops MCPE_*, yet its workflow steps start authoring workers."""
+    from app.db.models import Server
+    from app.runners import publication
+
+    server = Server(id="p1", slug="p1", name="p1", runner="publication", command="rev", env={})
+    assert publication.build(server).env == {"MCPE_CHILD_UID": "99", "MCPE_CHILD_GID": "100"}
+
+
+def test_publication_runtime_env_empty_when_off():
+    from app.db.models import Server
+    from app.runners import publication
+
+    server = Server(id="p1", slug="p1", name="p1", runner="publication", command="rev", env={})
+    assert publication.build(server).env == {}

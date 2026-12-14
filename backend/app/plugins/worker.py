@@ -9,12 +9,14 @@ import signal
 import sys
 from collections import Counter
 from contextlib import contextmanager
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 
 from app.plugins.blueprints import WireModel
 from app.plugins.detached import Launch
 from app.plugins.publication import Publication
+from app.runners import child_user
 from fastapi import HTTPException
 from pydantic import Field, model_validator
 
@@ -192,11 +194,15 @@ async def invoke(
             if not node:
                 raise HTTPException(503, "TypeScript authoring runtime unavailable")
             command = [node, "--input-type=module-typescript", "-e"]
+        # The author's code is third-party: with MCPE_CHILD_UID set it runs as that user,
+        # like a local server's child, so it can't read the control plane's keys, database
+        # or /proc/<pid>/environ. Its scratch directory is handed over first.
+        child_user.own(Path(directory))
+        argv, env = child_user.wrap([*command, worker.source], {})
         proc = await asyncio.create_subprocess_exec(
-            *command,
-            worker.source,
+            *argv,
             cwd=directory,
-            env={},
+            env=env,
             start_new_session=True,
             limit=FRAME,
             stdin=asyncio.subprocess.PIPE,

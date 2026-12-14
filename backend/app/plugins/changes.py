@@ -13,6 +13,7 @@ from app.diagnostics import diagnose
 from app.plugins.blueprints import WireModel, approved_packages, catalog, package_pins
 from app.plugins.publication import caller_key
 from app.plugins.worker import capacity, invoke
+from app.runners.child_user import WORKSPACES_DIRNAME
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import Field, RootModel
 from sqlalchemy import JSON, Column, text
@@ -81,7 +82,7 @@ class WorkspaceChange(SQLModel, table=True):
 
 
 def workspace_directory(root, provider, server):
-    return root / "workspaces" / provider / server.id / str(server.owner_generation)
+    return root / WORKSPACES_DIRNAME / provider / server.id / str(server.owner_generation)
 
 
 def binding(session, principal, namespace, name, server_id):

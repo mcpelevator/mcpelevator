@@ -16,6 +16,10 @@ mkdir -p "$workspace"
 sqlite3 "$workspace/notebook.sqlite" < workspace.sql
 ```
 
+With `MCPE_CHILD_UID` set, the plugin's worker runs as that user and must be able to write the
+database. mcpelevator hands `workspaces/` to that user on every start, so restart it, or run
+`chown -R "$MCPE_CHILD_UID:${MCPE_CHILD_GID:-$MCPE_CHILD_UID}" "$workspace"`.
+
 Generation 0 applies to a Server whose ownership has never changed. Each transfer selects a new workspace directory. Use a fresh database for the seed. In **Instance → Plugins**, review the digest and approve the `workspace.change` grant.
 
 ## Preview and apply

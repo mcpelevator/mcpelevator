@@ -230,8 +230,9 @@ supplying the admin token through a non-environment channel.
 
 **Separate UID (`MCPE_CHILD_UID`, opt-in).** Set `MCPE_CHILD_UID` (and optionally
 `MCPE_CHILD_GID`, which defaults to the UID) and every npx/uvx/command child (the setup,
-checkout and health shells, the stdio server, and an account-setup build or sign-in command)
-starts through `setpriv` as that user, with no supplementary groups, no inheritable capabilities
+checkout and health shells, the stdio server, and an account-setup build or sign-in command),
+and every plugin authoring worker (the author's Python or TypeScript, in the control plane and
+in a published plugin server's runtime alike), starts through `setpriv` as that user, with no supplementary groups, no inheritable capabilities
 and `no_new_privs` (`app.runners.child_user`). `setpriv` itself starts as root, so it never sees
 a variable that makes the loader or libc read from a path the child controls (`LD_*`, `LC_*`,
 `LANG`, and the rest of glibc's setuid list): those are renamed for it and restored by a `sh`
@@ -240,11 +241,14 @@ it. Their `HOME` is `<data>/home`, shared by every local server and kept when a 
 cleared, and the account vault (the Secret Service bus and keyring) runs as the same user.
 A different UID can't read the control plane's or the bridge's `/proc/<pid>/environ`, and
 without the socket's group it can't use a mounted `/var/run/docker.sock`. At boot the data
-directory is set to `0711` and every entry in it except the child roots (`cache/`, `repos/`, the
-npm and uv caches) to root-only, and the control plane's umask becomes `077`, so the database,
+directory is set to `0711` and every entry in it except the child roots (`cache/`, `repos/`, `workspaces/`,
+the npm and uv caches) to root-only, and the control plane's umask becomes `077`, so the database,
 `env.key` and OAuth tokens stay out of reach. The bridge itself stays root: it reads the
-registry. Docker-runner containers are unaffected. Limits: all local servers share the one UID,
-so they are isolated from the control plane, not from each other; a setup script can't install
+registry. Docker-runner containers are unaffected. Plugin workspaces (`workspaces/`) belong to
+the child user, since an approved plugin's worker and the Server it binds both edit them; every
+boot hands over whatever an operator added there by hand. Limits: all local servers share the one
+UID, so they are isolated from the control plane, not from each other, and every local server can
+reach every plugin workspace; a setup script can't install
 system packages (use `MCPE_APT_PACKAGES`); git over SSH can't use root's keys; and a socket that
 is world-writable, or owned by the chosen GID, is still reachable. Pair the docker runner with
 the dind sidecar rather than the host socket where you can. Secrets a server legitimately needs

@@ -35,6 +35,10 @@ HOME_DIRNAME = "home"
 # The Secret Service keyring scripts/docker-entrypoint.sh starts, as the child user when
 # this is on, so dropped servers can reach their saved sessions.
 VAULT_DIRNAME = "account-vault"
+# Plugin workspaces (app.plugins.changes.workspace_directory): an approved plugin's worker
+# reads and writes the bound Server's workspace, and so does that Server, both as the
+# child user. Operators add them by hand, so prepare() hands them over on every boot.
+WORKSPACES_DIRNAME = "workspaces"
 # Held back from setpriv's root stage and restored after the drop: every LD_*/LC_* and
 # locale variable, plus the rest of what glibc itself ignores for a setuid program
 # (unsecvars.h). All are plain shell names, so ``export`` can put them back.
@@ -109,9 +113,12 @@ def own(path: Path) -> None:
 
 def child_roots(data_dir: Path) -> set[Path]:
     """The directories the children write to: per-server caches, checkouts, their home, the
-    account vault, and the shared npm/uv caches."""
+    account vault, plugin workspaces, and the shared npm/uv caches."""
     data = data_dir.resolve()
-    roots = {cache_root(data), data / REPOS_DIRNAME, data / HOME_DIRNAME, data / VAULT_DIRNAME}
+    roots = {
+        cache_root(data), data / REPOS_DIRNAME, data / HOME_DIRNAME, data / VAULT_DIRNAME,
+        data / WORKSPACES_DIRNAME,
+    }
     roots |= {Path(os.environ[k]).resolve() for k in _SHARED_CACHE_ENV if os.environ.get(k)}
     return roots
 
@@ -165,6 +172,9 @@ def prepare() -> None:
     for root in roots:
         root.mkdir(parents=True, exist_ok=True)
         os.lchown(root, *who)  # cheap, and covers a root deleted since the last walk
+    # Workspaces are provisioned by hand, usually as root and after a boot, so walk them
+    # every time. Safe here: no child runs yet to swap a path for a symlink mid-walk.
+    _chown_tree(data / WORKSPACES_DIRNAME, *who)
     if marker.is_file() and marker.read_text() == done:
         return
     for root in roots:

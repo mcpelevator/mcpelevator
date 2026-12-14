@@ -185,12 +185,15 @@ options.
 By default every npx/uvx/command server runs as root inside the container. To run them as
 Unraid's `nobody:users` instead, add two **Variables**: `MCPE_CHILD_UID` = `99` and
 `MCPE_CHILD_GID` = `100`. Each server's setup, checkout and health shells and the server itself
-then start as that user, so a compromised package can't read mcpelevator's keys, database or
-process environment, and can't use a mounted Docker socket. That matters most if you enabled the
+then start as that user, and so does plugin code, so a compromised package can't read
+mcpelevator's keys, database or process environment, and can't use a mounted Docker socket
+unless the socket is world-writable or owned by that group (check its permissions before you
+rely on this). That matters most if you enabled the
 Docker runner with the host socket.
 
-On the next start mcpelevator makes `/data` private to root and hands the server caches and
-checkouts to that user. Setup scripts can no longer `apt-get install`; put those packages in
+On the next start mcpelevator makes `/data` private to root and hands the server caches,
+checkouts and plugin workspaces to that user. A plugin workspace you add by hand is handed over
+on the next restart, or run `chown -R 99:100` on it. Setup scripts can no longer `apt-get install`; put those packages in
 `MCPE_APT_PACKAGES`. Remove the two variables to go back to root.
 
 ## Updating
