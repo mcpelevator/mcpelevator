@@ -1014,10 +1014,10 @@ Ordinary values aren't scrubbed. Tool arguments and results, prompts and file co
 > **Want to expose this over the internet — e.g. to reach it from Claude?** See
 > [docs/claude-web-exposure.md](docs/claude-web-exposure.md)
 > for three concrete, secure recipes: **Path A** (claude.ai **web/mobile**) —
-> a Cloudflare Tunnel plus a Cloudflare Access self-hosted app with **Managed OAuth**,
-> since web/mobile and Desktop's account-UI **remote connectors** are OAuth-only and
-> can't send a bearer; and **Path B** (Claude **Code** / **locally-configured**
-> Desktop) — a public HTTPS tunnel plus mcpelevator's built-in **bearer** auth; and
+> a Cloudflare Tunnel plus a Cloudflare Access self-hosted app with **Managed OAuth**;
+> **Path B** — a public HTTPS tunnel plus mcpelevator's built-in **bearer** auth for
+> Claude Code, locally configured Desktop, or an account-level remote connector
+> with the **API key** sign-in option (verify that flow before relying on it); and
 > **Path C** (claude.ai **web/mobile**) — mcpelevator's `oauth` provider backed by
 > your own authorization server.
 > To use one Cloudflare Tunnel and hostname for interactive OAuth and token-based
