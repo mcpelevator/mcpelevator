@@ -7,17 +7,19 @@ real commands and dashboard steps, and helps you pick.
 
 > TL;DR
 > - Claude web/mobile connect to your server from **Anthropic's cloud**, so the
->   endpoint must be a **public HTTPS URL** — `127.0.0.1:8080` is unreachable to it.
-> - Claude web custom connectors support only **OAuth** or **no auth** — there is
->   **no field for a static bearer token or custom headers**.
+>   endpoint must be a **public HTTPS URL on port 443** — a loopback or LAN-only URL
+>   is unreachable to it. The same applies to Desktop connectors added to your account.
+> - Claude's remote custom connector can send a static bearer credential via its
+>   **API key** sign-in option. That option is documented by Anthropic; the full
+>   remote-connector flow with mcpelevator has not been verified here.
 > - mcpelevator ships `none`, `bearer`, and (new) `oauth` auth. `oauth` turns
 >   mcpelevator into an OAuth 2.1 **resource server** (RFC 9728) for an
 >   authorization server you already run — no bearer field needed on the client.
 > - **Path A** (claude.ai web **and mobile**): a **Cloudflare Tunnel** to your
 >   loopback origin **+ a Cloudflare Access self-hosted application with Managed
 >   OAuth** in front. Access provides the OAuth layer ahead of mcpelevator.
-> - **Path B** (Claude Code / Desktop via local config): a public HTTPS tunnel **+
->   mcpelevator's built-in bearer auth**. Simplest, works today.
+> - **Path B** (static bearer): a public HTTPS tunnel plus mcpelevator's built-in
+>   bearer auth. Use a server-scoped token; verify the connection before relying on it.
 > - **Path C** (claude.ai web/mobile with your own identity provider): mcpelevator's
 >   `oauth` resource server validates JWTs from your authorization server. The JWT
 >   audience is required so tokens minted for another app cannot be reused here.
@@ -25,9 +27,11 @@ real commands and dashboard steps, and helps you pick.
 ## The constraint, in one picture
 
 ```text
-Claude Code / Desktop (local cfg) ─┐  can send Authorization: Bearer  ──►  Path B
-                                   │
-web / mobile / Desktop remote ─────┘  OAuth or no-auth ONLY ──►  Path A or C
+Claude Code / Desktop (local cfg) ── static bearer ──────────────► Path B
+
+Account-level remote connector ───── API key (static bearer) ───► Path B*
+                                └─── OAuth ─────────────────────► Path A or C
+                                * Verify tool registration and a tool call.
                                           │
                                           ▼
                           public HTTPS endpoint (Anthropic's IPs dial OUT to it)
@@ -44,17 +48,13 @@ Two facts drive everything below:
    public internet from Anthropic's IP ranges. A loopback or LAN-only address is
    invisible to them. You need a **public HTTPS URL with a valid certificate**.
 
-2. **Claude web's auth is OAuth-or-nothing.** The claude.ai connector UI only lets
-   you set an OAuth Client ID/Secret under *Advanced settings*. There is no place to
-   paste a bearer token or add a custom header. mcpelevator's `bearer` provider
-   returns `WWW-Authenticate: Bearer` on a 401 but advertises **no OAuth
-   protected-resource metadata**, so Claude web's OAuth discovery finds no
-   authorization server and the connect fails. (Claude **Code**, by contrast, can
-   send a static `Authorization: Bearer` header directly.)
+2. **Select the sign-in method that matches the endpoint.** A native
+   mcpelevator bearer endpoint does not advertise an OAuth authorization server.
+   Choose **API key** with **Authorization: Bearer** if that option is available,
+   rather than relying on automatic OAuth discovery. Use **OAuth** for Paths A and
+   C, especially when each user needs a separate identity. Do not select
+   **No sign-in** for a bearer-protected endpoint.
 
-That is the whole reason "expose for web securely" needs more than flipping a port.
-Path A puts an OAuth-aware gate in front of mcpelevator; Cloudflare Access's
-**Managed OAuth** provides that layer.
 
 ## Never do this
 
@@ -538,20 +538,17 @@ Caveats:
 
 ## Path B — Claude Code / Desktop (public HTTPS + bearer)
 
-This is the **simplest secure path that works today**, and it's the right one if
-"web" was loose and you'd accept Claude Code or **locally-configured** Claude
-Desktop. These **can send a static `Authorization: Bearer` header** (Code natively;
-Desktop via the local `claude_desktop_config.json` + `mcp-remote` bridge), which is
-precisely what mcpelevator's built-in `bearer` provider checks — so no OAuth layer
-is needed. Two surfaces are deliberately *not* here: the **mobile** app, and
-Desktop's **remote connectors added through the Claude account UI** — both are
-dialed from Anthropic's cloud with nowhere to set a header, just like the browser,
-so they need **Path A or Path C**. (Only Desktop's *local* config path qualifies for bearer.)
+Claude Code sends a static bearer header natively. Desktop's local config can
+send it via the `mcp-remote` bridge. The **account-level remote connector** is
+different: it runs from Anthropic's cloud, including on Desktop, and accepts a
+static bearer credential through **API key** sign-in. A shared connector token
+grants the same access to everyone using it; use OAuth if you need per-user access.
+
 
 ### Step 1 — Shared baseline
 
-Do the **Shared baseline** above, with each server's auth set to `bearer` and a
-token minted (scope `all` or a single server).
+Do the **Shared baseline** above. Set the target server to `bearer` and mint a token
+scoped to that server. Do not give the connector an admin or all-servers token.
 
 ### Step 2 — Stand up a public HTTPS tunnel
 
@@ -616,6 +613,14 @@ Either tunnel gives you a public HTTPS URL mapped to `http://127.0.0.1:8080`:
   }
   ```
 
+- **Claude account-level remote connector**: follow [Anthropic's setup guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+  Add the exact public HTTPS URL ending in `/s/<slug>/mcp`. Choose **API key** →
+  **Send as** → **Authorization: Bearer**. Paste just the token; the preset adds
+  the prefix. Use a disposable, non-admin server first. Confirm that the connector
+  initializes, lists the expected tools, and completes one harmless call. A
+  reachable URL alone does not verify MCP compatibility. If setup fails, keep
+  authentication enabled and use Path A or C if suitable.
+
 ### Step 4 — Verify the token is required
 
 ```bash
@@ -633,10 +638,10 @@ curl -i -H "Authorization: Bearer <OTHER_SERVER_TOKEN>" https://mcp.example.com/
 
 | Capability | **Path A: Access Managed OAuth** | **Path B: bearer** | **Path C: external authorization server** |
 |---|---|---|---|
-| Works in claude.ai **web browser** | ✅¹ (self-hosted-app recipe; #478 did not reproduce in local testing) | ❌ (web can't send a bearer) | ✅ (when the AS supports Claude's OAuth client flow) |
-| Works in Claude **mobile app** | ✅ (same self-hosted-app recipe as web) | ❌ (mobile can't send a bearer) | ✅ (same OAuth connector as web) |
+| Works in claude.ai **web browser** | ✅¹ (self-hosted-app recipe; #478 did not reproduce in local testing) | API key option documented; mcpelevator flow unverified | ✅ (when the AS supports Claude's OAuth client flow) |
+| Works in Claude **mobile app** | ✅ (same self-hosted-app recipe as web) | Account connector; verify on mobile | ✅ (same OAuth connector as web) |
 | Works in Claude **Code / Desktop (local config)** | ✅ (turn on **Allow loopback clients** on the Access app; see Step 3) | ✅ | ✅ (with an OAuth-capable client) |
-| Works in Claude **Desktop remote connector** (account UI) | ✅ (cloud-dialed like web; same self-hosted-app recipe) | ❌ (cloud-dialed, no header) | ✅ (same OAuth connector as web) |
+| Works in Claude **Desktop remote connector** (account UI) | ✅ (cloud-dialed like web; same self-hosted-app recipe) | Same cloud connector as web; verify end to end | ✅ (same OAuth connector as web) |
 | Auth mechanism | OAuth 2.1 + PKCE at the Access edge | mcpelevator `bearer` token | JWT validation at mcpelevator against the AS's JWKS |
 | Setup effort | Higher (tunnel + Access app + Managed OAuth) | Lower (tunnel only) | Medium if you already operate an AS |
 | Maturity today | Self-hosted-app recipe works today; the #478 failure did not reproduce in local testing (exact cause unconfirmed); the separate MCP *portal* path still has an open report (#410) | Stable, fully supported by mcpelevator v1 | Built in; interoperability depends on the AS's DCR or static-client support |
@@ -649,10 +654,10 @@ that matters). It is **not** a generally-confirmed upstream fix — #478 reports
 resolution and the exact cause wasn't confirmed from the wire — so treat this as
 "works in this configuration" and test with a throwaway server before relying on it.
 
-**Rule of thumb:** if you need the **browser or mobile** connector, take **Path A**
-for Cloudflare Access or **Path C** when you already operate a compatible authorization
-server. Test either OAuth path with a throwaway server first. If Claude Code or local
-Desktop is acceptable, take **Path B** because it is secure and simpler.
+**Rule of thumb:** for one low-privilege server, try **Path B** with a
+server-scoped token and verify it end to end. Keep a working OAuth setup if it
+already meets your needs. Choose **Path A** or **Path C** for per-user sign-in
+and test that path with a throwaway server before relying on it.
 
 ## Security checklist before you go live
 
@@ -671,7 +676,7 @@ Desktop is acceptable, take **Path B** because it is secure and simpler.
 ## References
 
 - [Get started with custom connectors using remote MCP — Claude Help Center](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
-- [Custom connectors only support OAuth client id/secret — no bearer/custom headers (anthropics/claude-ai-mcp #112)](https://github.com/anthropics/claude-ai-mcp/issues/112)
+- [Static bearer support rollout (anthropics/claude-ai-mcp #112)](https://github.com/anthropics/claude-ai-mcp/issues/112)
 - [claude.ai web/mobile OAuth fails against Cloudflare Access Managed OAuth MCP portal (anthropics/claude-ai-mcp #410)](https://github.com/anthropics/claude-ai-mcp/issues/410)
 - [claude.ai connector registers 0 tools against a self-hosted Access app — missing RFC 8707 `resource` parameter (anthropics/claude-ai-mcp #478)](https://github.com/anthropics/claude-ai-mcp/issues/478) — mid-2026 report; **no longer reproduces** — the self-hosted-app recipe now connects and registers tools (exact cause not confirmed from the wire).
 - [Create a remotely-managed Cloudflare Tunnel — Cloudflare One docs](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
