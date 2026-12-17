@@ -1,0 +1,186 @@
+"""The park engine against real processes (issue #554).
+
+Each test runs a Python child that holds ~100 MB of state, a worker thread that keeps
+counting, a SIGUSR1 counter, and a grandchild holding its own memory. The child answers
+"sum" on stdin with a digest of its state, its tick count and the signals it saw.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+import pytest
+
+from app.supervisor import park
+
+_CHILD = r"""
+import hashlib, os, signal, subprocess, sys, threading, time
+data = bytearray(os.urandom(1 << 20)) * 100
+ticks = [0]
+def work():
+    while True:
+        ticks[0] += 1
+        time.sleep(0.005)
+threading.Thread(target=work, daemon=True).start()
+seen = []
+signal.signal(signal.SIGUSR1, lambda *_: seen.append(1))
+grandchild = subprocess.Popen([sys.executable, "-c",
+    "import os, time; x = bytearray(os.urandom(1 << 20)) * 30; time.sleep(3600)"])
+time.sleep(0.5)
+print(grandchild.pid, flush=True)
+for line in sys.stdin:
+    print(hashlib.sha256(data).hexdigest(), ticks[0], len(seen), flush=True)
+"""
+
+
+def _rss_anon_kb(pid: int) -> int:
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            if line.startswith("RssAnon:"):
+                return int(line.split()[1])
+    raise AssertionError("no RssAnon")
+
+
+def _status(pid: int, key: str) -> str:
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            if line.startswith(key + ":"):
+                return line.split(":", 1)[1].strip()
+    raise AssertionError(key)
+
+
+class _Child:
+    def __init__(self) -> None:
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", _CHILD],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        self.grandchild = int(self.proc.stdout.readline())
+
+    def ask(self) -> tuple[str, int, int]:
+        self.proc.stdin.write("sum\n")
+        self.proc.stdin.flush()
+        digest, ticks, seen = self.proc.stdout.readline().split()
+        return digest, int(ticks), int(seen)
+
+    def close(self) -> None:
+        for pid in (self.grandchild, self.proc.pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.proc.wait(timeout=10)
+
+
+@pytest.fixture
+def child():
+    c = _Child()
+    yield c
+    c.close()
+
+
+def test_probe_passes_on_this_host(tmp_path):
+    assert park.probe(tmp_path) is None
+
+
+def test_park_drops_memory_and_wake_restores_state_and_thread(child, tmp_path):
+    digest, _, _ = child.ask()
+    assert _rss_anon_kb(child.proc.pid) > 90_000
+    dump = tmp_path / "parked" / "s.mem"
+    dump.parent.mkdir(mode=0o700)
+
+    parked = park.park([child.proc.pid], dump)
+
+    assert _rss_anon_kb(child.proc.pid) < 5_000
+    assert _rss_anon_kb(child.grandchild) < 5_000
+    assert stat.S_IMODE(dump.stat().st_mode) == 0o600
+    assert parked.bytes > 120 * (1 << 20)
+    assert _status(child.proc.pid, "State").startswith("t")
+
+    assert park.wake(parked) is True
+
+    assert not dump.exists()
+    assert _status(child.proc.pid, "TracerPid") == "0"
+    assert _status(child.grandchild, "TracerPid") == "0"
+    after, ticks1, _ = child.ask()
+    assert after == digest
+    time.sleep(0.2)
+    _, ticks2, _ = child.ask()
+    assert ticks2 > ticks1  # the worker thread runs again
+    assert _rss_anon_kb(child.grandchild) > 25_000
+
+
+def test_wake_reports_failure_when_the_child_died_while_parked(child, tmp_path):
+    dump = tmp_path / "s.mem"
+    parked = park.park([child.proc.pid], dump)
+    os.kill(child.proc.pid, signal.SIGKILL)
+    time.sleep(0.1)
+
+    assert park.wake(parked) is False
+
+    assert not dump.exists()
+    assert child.proc.wait(timeout=10) == -signal.SIGKILL
+    # The grandchild was killed rather than released with its memory dropped.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            if _status(child.grandchild, "State").startswith("Z"):
+                break
+        except FileNotFoundError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("grandchild survived a failed wake")
+
+
+def test_a_signal_sent_while_parked_is_delivered_after_wake(child, tmp_path):
+    parked = park.park([child.proc.pid], tmp_path / "s.mem")
+    os.kill(child.proc.pid, signal.SIGUSR1)
+    time.sleep(0.2)
+    assert park.wake(parked) is True
+    time.sleep(0.1)
+    _, _, seen = child.ask()
+    assert seen == 1
+
+
+def test_a_park_that_fails_midway_leaves_the_tree_running_and_detached(
+    child, tmp_path, monkeypatch
+):
+    digest, _, _ = child.ask()
+    real = park._madvise
+    calls = []
+
+    def fail_later(*args):
+        calls.append(1)
+        if len(calls) > 5:
+            raise OSError("injected failure")
+        return real(*args)
+
+    monkeypatch.setattr(park, "_madvise", fail_later)
+    dump = tmp_path / "s.mem"
+    with pytest.raises(park.ParkError) as err:
+        park.park([child.proc.pid], dump)
+
+    assert err.value.clean is True
+    assert len(calls) > 5  # it failed after it had started dropping memory
+    assert not dump.exists()
+    for pid in (child.proc.pid, child.grandchild):
+        assert _status(pid, "TracerPid") == "0"
+        assert not _status(pid, "State").startswith("t")
+    after, ticks1, _ = child.ask()
+    assert after == digest
+    time.sleep(0.2)
+    assert child.ask()[1] > ticks1
+
+
+def test_discard_kills_the_parked_tree(child, tmp_path):
+    dump = tmp_path / "s.mem"
+    parked = park.park([child.proc.pid], dump)
+    park.discard(parked)
+    assert not dump.exists()
+    assert child.proc.wait(timeout=10) == -signal.SIGKILL
