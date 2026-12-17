@@ -178,8 +178,23 @@ def build(app: FastAPI) -> "_Gate":
     @mcp.tool(annotations=_READ)
     async def get_settings() -> Any:
         """Runtime settings: public base URL and latest reachability check, bind mode, allowed hosts, default auth provider,
-        control-plane auth, idle timeout, usage retention, OAuth, docker runner."""
+        control-plane auth, idle timeout, usage retention, OAuth, docker runner.
+
+        public_url_check.checked_at is when that check last ran; it does not rerun on its
+        own, so an old one may be stale. check_public_url runs it again."""
         return await api("GET", "/api/settings")
+
+    @mcp.tool(annotations={**_WRITE, "openWorldHint": True})
+    async def check_public_url() -> Any:
+        """Run the public URL reachability check again now (admin only) and return the
+        settings with the new public_url_check. The gateway requests its own
+        /api/health through the public URL with no credentials. status is "reachable"
+        (this installation answered over HTTPS), "auth_required" (the URL answered 401 or
+        403, so it is up, but a sign-in layer in front of mcpelevator stopped the check
+        before it could confirm this installation), "unreachable" (no usable answer, or one
+        that isn't this installation), or "not_https". With no public URL saved, nothing is
+        checked."""
+        return await api("POST", "/api/settings/public-url/check")
 
     @mcp.tool(annotations=_WRITE)
     async def update_settings(changes: SettingsUpdate) -> Any:

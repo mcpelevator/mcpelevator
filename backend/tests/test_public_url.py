@@ -1,6 +1,7 @@
 """The operator-configured public URL through normal Network settings and endpoint reads."""
 
 import asyncio
+import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -11,6 +12,7 @@ import pytest
 from app import db
 from app.config import get_settings
 from app.main import create_app
+from app.supervisor.supervisor import Supervisor
 from conftest import LOOPBACK
 from fastapi.testclient import TestClient
 
@@ -177,3 +179,108 @@ def test_legacy_service_alias_seeds_on_upgrade_and_reports_http(instance, monkey
         assert client.get("/api/settings").json()["public_base_url"] == "http://mcp_gateway:8080"
         check = client.post("/api/settings/public-url/check").json()["public_url_check"]
         assert check["url"] == "http://mcp_gateway:8080" and check["status"] == "not_https"
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_sign_in_layer_in_front_reads_as_auth_required_not_unreachable(instance, monkeypatch, code):
+    # mcpelevator never answers its own /api/health with 401/403: an access proxy
+    # (Cloudflare Access, a forward-auth outpost) in front of it did. The URL is up,
+    # but the check can't confirm this installation through that layer (issue #550).
+    seen = []
+
+    async def send(request):
+        seen.append(request)
+        return httpx.Response(code, headers={"www-authenticate": 'Bearer realm="edge"'})
+
+    with instance() as client:
+        offline_https(monkeypatch, send)
+        check = client.patch("/api/settings", json={"public_base_url": "https://gated.example/office"}).json()[
+            "public_url_check"
+        ]
+    assert check["status"] == "auth_required"
+    assert f"HTTP {code}" in check["reason"] and "/office/api/health" in check["reason"]
+    assert len(seen) == 1 and not any(name in seen[0].headers for name in ("authorization", "cookie"))
+
+
+@pytest.mark.parametrize("code", [404, 500, 502, 503])
+def test_an_outage_behind_the_public_url_still_reads_as_unreachable(instance, monkeypatch, code):
+    async def send(request):
+        return httpx.Response(code)
+
+    with instance() as client:
+        offline_https(monkeypatch, send)
+        check = client.patch("/api/settings", json={"public_base_url": "https://down.example"}).json()[
+            "public_url_check"
+        ]
+    assert check["status"] == "unreachable"
+    assert check["reason"] == f"The public URL returned HTTP {code}."
+
+
+def test_a_200_from_something_else_is_not_reachable(instance, monkeypatch):
+    # An answer without this installation's proof stays unreachable, so a page the
+    # sign-in layer serves with 200 can't pass for mcpelevator either.
+    async def send(request):
+        return httpx.Response(200, text="<html>Sign in</html>")
+
+    with instance() as client:
+        offline_https(monkeypatch, send)
+        check = client.patch("/api/settings", json={"public_base_url": "https://login.example"}).json()[
+            "public_url_check"
+        ]
+    assert check["status"] == "unreachable"
+    assert "did not identify this mcpelevator installation" in check["reason"]
+
+
+def test_check_again_reports_reachable_once_the_layer_lets_health_through(instance, monkeypatch):
+    gated = Event()
+    gated.set()
+    with instance() as client:
+
+        async def send(request):
+            if gated.is_set():
+                return httpx.Response(401)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app)) as proxy:
+                return await proxy.get("https://edge.example/api/health", headers=request.headers)
+
+        offline_https(monkeypatch, send)
+        first = client.patch("/api/settings", json={"public_base_url": "https://edge.example"}).json()
+        assert first["public_url_check"]["status"] == "auth_required"
+        gated.clear()
+        again = client.post("/api/settings/public-url/check").json()["public_url_check"]
+        assert again["status"] == "reachable"
+        assert again["checked_at"] > first["public_url_check"]["checked_at"]
+        assert client.get("/api/settings").json()["public_url_check"] == again
+
+
+def test_control_mcp_reruns_the_public_url_check(instance, monkeypatch):
+    async def parked(self):
+        await asyncio.Event().wait()
+
+    # Provision the built-in server, and park the reconciler so its bridge never starts:
+    # the tool runs in-process through /api/mcp.
+    monkeypatch.setenv("MCPE_CONTROL_MCP", "true")
+    monkeypatch.setattr(Supervisor, "run_forever", parked)
+    get_settings.cache_clear()
+    calls = []
+
+    async def send(request):
+        calls.append(request)
+        return httpx.Response(401)
+
+    def call(client, name):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+        r = client.post("/api/mcp", json=body, headers={"accept": "application/json, text/event-stream"})
+        assert r.status_code == 200, r.text
+        line = next((x for x in r.text.splitlines() if x.startswith("data:")), None)
+        result = (json.loads(line[5:]) if line else r.json())["result"]
+        assert not result["isError"], result
+        return json.loads(result["content"][0]["text"])
+
+    with instance() as client:
+        offline_https(monkeypatch, send)
+        client.patch("/api/settings", json={"public_base_url": "https://gated.example"}).raise_for_status()
+        assert len(calls) == 1
+        settings = call(client, "check_public_url")
+        assert len(calls) == 2
+        assert settings["public_url_check"]["status"] == "auth_required"
+        assert call(client, "get_settings")["public_url_check"] == settings["public_url_check"]
