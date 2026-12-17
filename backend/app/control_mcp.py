@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import quote
 
 import httpx
@@ -94,6 +94,45 @@ _READ = {"readOnlyHint": True, "openWorldHint": False}
 _ADD = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 _WRITE = {"readOnlyHint": False, "openWorldHint": False}
 _DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
+
+# Issue #549: the read tools below return the dashboard's whole payload by default, which
+# on a real instance can be too large for a client to accept. These are the trimmed shapes
+# they offer instead. The trimming happens here, over the /api response, so the REST
+# contract the UI reads stays exactly as it is.
+
+# A server's live state, as ``list_servers`` filters on it. Mirrors ``models.STATES``
+# (``test_list_servers_state_filter_names_every_state`` fails when they drift apart).
+ServerState = Literal["stopped", "starting", "running", "unhealthy", "failed", "stopping", "idle"]
+
+# What ``list_servers(brief=True)`` keeps of each server.
+_BRIEF_SERVER_FIELDS = ("id", "slug", "name", "runner", "enabled", "state", "tools_count", "last_error")
+
+# What ``get_usage`` keeps of the instance totals in its "summary" and "unused" views.
+_USAGE_TOTALS = ("since", "tool_calls", "other_requests", "last_call_at", "active_servers")
+
+
+def _usage_view(data: dict, view: str) -> dict:
+    """``get_usage``'s trimmed views over the full /api/usage body: the totals plus one
+    row per server ("summary"), or only the servers with no tool calls ("unused")."""
+    servers = data.get("servers", [])
+    rows = [row for row in servers if not row.get("tool_calls")] if view == "unused" else servers
+    return {
+        **{key: data.get(key) for key in _USAGE_TOTALS},
+        "server_count": len(servers),
+        "servers": rows,
+    }
+
+
+def _server_listing(data: dict, *, brief: bool, state: str | None, enabled: bool | None) -> dict:
+    """``list_servers``' filters and brief shape over the /api/servers listing."""
+    items = [
+        item for item in data.get("items", [])
+        if (state is None or item.get("state") == state)
+        and (enabled is None or item.get("enabled") is enabled)
+    ]
+    if brief:
+        items = [{key: item.get(key) for key in _BRIEF_SERVER_FIELDS} for item in items]
+    return {"items": items}
 
 
 
@@ -272,31 +311,64 @@ def build(app: FastAPI) -> "_Gate":
         return await api("PATCH", "/api/settings", json=changes.model_dump(exclude_unset=True))
 
     @mcp.tool(annotations=_READ)
-    async def get_usage(days: Annotated[int, Field(ge=1)] = 7) -> Any:
-        """Instance-wide tool-call counts over the trailing ``days``: totals, a series,
-        and per-server / per-tool rollups (only servers visible to the caller)."""
-        return await api("GET", "/api/usage", params={"days": days})
+    async def get_usage(
+        days: Annotated[int, Field(ge=1)] = 7,
+        view: Literal["full", "summary", "unused"] = "full",
+    ) -> Any:
+        """Instance-wide tool-call counts over the trailing ``days`` (only servers visible
+        to the caller). ``view`` picks how much comes back:
+
+        - "full" (default): totals, a series, the series split by server, hourly counts,
+          and per-server / per-tool rollups. It grows with servers x tools x days, so on a
+          large instance it can be too big to read in one go.
+        - "summary": the totals and one row per server (tool calls, other requests, last
+          call, tools called out of tools known), busiest first. No series, hourly or
+          per-tool rows.
+        - "unused": the same, keeping only the servers with no tool calls in the window
+          (other_requests still shows any non-tool traffic they had).
+
+        ``server_count`` is how many servers the window covered. One server's per-tool
+        counts are ``get_server_usage``."""
+        data = await api("GET", "/api/usage", params={"days": days})
+        return data if view == "full" else _usage_view(data, view)
 
     # ---- Servers ------------------------------------------------------------
 
     @mcp.tool(annotations=_READ)
-    async def list_servers() -> Any:
+    async def list_servers(
+        brief: bool = False,
+        state: Optional[ServerState] = None,
+        enabled: Optional[bool] = None,
+    ) -> Any:
         """Every server visible to the caller, with id, slug, runner, enabled flag,
-        live state, endpoint URLs, and discovered tools."""
-        return await api("GET", "/api/servers")
+        live state, endpoint URLs, and discovered tool names. ``brief`` returns only
+        id, slug, name, runner, enabled, state, tools_count and last_error for each, which
+        stays small on an instance with many servers or tools. ``state`` and ``enabled``
+        keep only the servers that match."""
+        data = await api("GET", "/api/servers")
+        if not brief and state is None and enabled is None:
+            return data
+        return _server_listing(data, brief=brief, state=state, enabled=enabled)
 
     @mcp.tool(annotations=_READ)
-    async def get_server(server_id: str, include_document: bool = False) -> Any:
+    async def get_server(
+        server_id: str, include_document: bool = False, include_tools: bool = True
+    ) -> Any:
         """One server's full detail: launch spec, live state, startup status, OAuth
         status, tools, and its /s/<slug> URLs. ``include_document`` also returns an
         openapi server's stored document (``openapi_document``) or a graphql server's
         stored schema (``graphql_schema``); they can be large, so they're left out by
-        default. Read one before editing it."""
-        return await api(
+        default. ``include_tools`` false leaves out ``tools`` (every tool's description
+        and input schema, which grows with the server's tool count); ``tool_names`` and
+        ``tools_count`` still say which tools it has. Read one before editing it."""
+        detail = await api(
             "GET",
             f"/api/servers/{_seg(server_id)}",
             params={"include_document": "true" if include_document else None},
         )
+        if not include_tools:
+            detail.pop("tools", None)
+        return detail
 
     @mcp.tool(annotations=_READ)
     async def list_blueprints() -> Any:

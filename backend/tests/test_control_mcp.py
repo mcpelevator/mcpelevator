@@ -1366,3 +1366,106 @@ def test_admin_settings_tools_set_read_and_clear_the_public_url(client):
     assert not error and settings["public_base_url"] == "http://edge.example/site"
     error, cleared = _call(client, "update_settings", {"changes": {"public_base_url": ""}}, auth)
     assert not error and cleared["public_url_check"] is None
+
+
+# ---- Trimmed results (issue #549) ----------------------------------------------
+
+
+def _echo(client, name: str) -> dict:
+    _, created = _call(
+        client, "create_server", {"spec": {"name": name, "runner": "command", "command": "echo"}}
+    )
+    return created
+
+
+def test_get_usage_summary_and_unused_views_trim_the_full_payload(client):
+    from app.db.models import UsageBucket
+    from app.usage import recorder
+
+    busy, quiet = _echo(client, "busy"), _echo(client, "quiet")
+    try:
+        recorder.record(busy["id"], ["search"])
+        recorder.record(busy["id"], ["search"])
+
+        _, full = _call(client, "get_usage", {"days": 1})
+        assert {"series", "series_by_server", "hourly", "tools"} <= full.keys()  # default unchanged
+
+        _, summary = _call(client, "get_usage", {"days": 1, "view": "summary"})
+        assert set(summary) == {
+            "since", "tool_calls", "other_requests", "last_call_at", "active_servers",
+            "server_count", "servers",
+        }
+        assert summary["tool_calls"] == full["tool_calls"] == 2
+        assert summary["server_count"] == len(full["servers"])
+        assert summary["servers"] == full["servers"]
+        assert summary["servers"][0]["slug"] == busy["slug"]  # busiest first
+
+        _, unused = _call(client, "get_usage", {"days": 1, "view": "unused"})
+        slugs = {row["slug"] for row in unused["servers"]}
+        assert quiet["slug"] in slugs and busy["slug"] not in slugs
+        assert all(row["tool_calls"] == 0 for row in unused["servers"])
+        assert unused["server_count"] == summary["server_count"]
+        assert len(json.dumps(unused)) < len(json.dumps(summary)) < len(json.dumps(full))
+
+        is_error, out = _call(client, "get_usage", {"view": "everything"})
+        assert is_error
+    finally:
+        with Session(get_engine()) as s:
+            s.execute(delete(UsageBucket))
+            s.commit()
+
+
+def test_list_servers_brief_and_filters(client):
+    created = _echo(client, "echo")
+
+    _, full = _call(client, "list_servers")
+    assert {"tool_names", "urls", "transports"} <= full["items"][0].keys()  # default unchanged
+
+    _, brief = _call(client, "list_servers", {"brief": True})
+    assert [set(item) for item in brief["items"]] == [
+        {"id", "slug", "name", "runner", "enabled", "state", "tools_count", "last_error"}
+    ] * len(full["items"])
+    assert [item["id"] for item in brief["items"]] == [item["id"] for item in full["items"]]
+
+    _, off = _call(client, "list_servers", {"enabled": False})
+    assert [item["id"] for item in off["items"]] == [created["id"]]
+    _, on = _call(client, "list_servers", {"enabled": True, "brief": True})
+    assert [item["slug"] for item in on["items"]] == ["mcpelevator"]
+
+    stopped = next(item["state"] for item in full["items"] if item["id"] == created["id"])
+    _, by_state = _call(client, "list_servers", {"state": stopped})
+    assert created["id"] in {item["id"] for item in by_state["items"]}
+    assert all(item["state"] == stopped for item in by_state["items"])
+
+    is_error, _ = _call(client, "list_servers", {"state": "sleeping"})
+    assert is_error
+
+
+def test_list_servers_state_filter_names_every_state():
+    from typing import get_args
+
+    from app.control_mcp import ServerState
+    from app.db.models import STATES
+
+    assert set(get_args(ServerState)) == set(STATES)
+
+
+def test_get_server_can_leave_the_tools_out(client, monkeypatch):
+    from app.api import servers as servers_api
+
+    tools = [
+        {"name": "alpha", "description": "a", "inputSchema": {"type": "object"}},
+        {"name": "beta", "description": "b", "inputSchema": {"type": "object"}},
+    ]
+    monkeypatch.setattr(
+        servers_api, "_live_state", lambda server, sup, session: ("running", None, 1, 1, tools, None)
+    )
+    created = _echo(client, "echo")
+
+    _, full = _call(client, "get_server", {"server_id": created["id"]})
+    assert [t["name"] for t in full["tools"]] == ["alpha", "beta"]  # default unchanged
+
+    _, lean = _call(client, "get_server", {"server_id": created["id"], "include_tools": False})
+    assert "tools" not in lean
+    assert lean["tool_names"] == ["alpha", "beta"] and lean["tools_count"] == 2
+    assert {k: v for k, v in full.items() if k != "tools"} == lean
