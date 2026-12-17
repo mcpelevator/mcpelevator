@@ -194,3 +194,43 @@ it.each([
 	expect(actions).toContain('Delete');
 	expect(actions.includes('Clone')).toBe(cloneAvailable);
 });
+
+describe('ServerRow memory', () => {
+	function memoryCell(target: HTMLElement): HTMLElement {
+		const cell = [...target.querySelectorAll('td')].find((td) =>
+			td.querySelector('.mobile-label')?.textContent === 'Memory'
+		);
+		if (!cell) throw new Error('Memory cell not found');
+		return cell;
+	}
+
+	it('shows the measured memory and process count of a running server', () => {
+		const { target } = render(summary({ rss_bytes: 450_330_624, processes: 4 }));
+		const cell = memoryCell(target);
+		expect(cell.textContent).toContain('429 MiB');
+		expect(cell.textContent).toContain('4 processes');
+		expect(cell.querySelector('[title]')?.getAttribute('title')).toContain('Resident memory');
+	});
+
+	it('notes that only the docker client is counted for a docker server', () => {
+		const { target } = render(summary({ runner: 'docker', rss_bytes: 189_374_464, processes: 2 }));
+		expect(memoryCell(target).querySelector('[title]')?.getAttribute('title')).toContain(
+			'docker run client'
+		);
+	});
+
+	it('shows a dash with a reason for a stopped server', () => {
+		const { target } = render(
+			summary({ state: 'stopped', enabled: false, pid: null, port: null, rss_bytes: null, processes: null })
+		);
+		const cell = memoryCell(target);
+		expect(cell.textContent).toContain('—');
+		expect(cell.querySelector('.sr-only')?.textContent).toBe('Not running');
+		expect(cell.textContent).not.toContain('MiB');
+	});
+
+	it('says a running server without figures was not measured', () => {
+		const { target } = render(summary({ rss_bytes: null, processes: null }));
+		expect(memoryCell(target).querySelector('.sr-only')?.textContent).toBe('Not measured on this host');
+	});
+});
