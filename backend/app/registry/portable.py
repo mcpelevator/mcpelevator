@@ -23,7 +23,7 @@ from sqlmodel import Session
 
 from app import sealed
 from app.account_setup.runtime import profile_key
-from app.api.schemas import AuthProvider, OauthClientMode, ToolOverride
+from app.api.schemas import AuthProvider, IdleMode, OauthClientMode, ToolOverride
 from app.auth.policy import LOCAL_RUNNERS
 from app.db.models import BUILTIN_RUNNER, RUNNERS, Server
 from app.registry import service
@@ -76,6 +76,7 @@ class PortableServer(BaseModel):
     withheld_oauth_client_secret: StrictBool = False
     oauth_client_mode: OauthClientMode = "inherit"
     idle_timeout_s: Optional[StrictInt] = None
+    idle_mode: Optional[IdleMode] = None
     start_timeout_s: Optional[StrictInt] = None
     repo_build_timeout_s: Optional[StrictInt] = None
     health_check_tool: Optional[StrictStr] = None

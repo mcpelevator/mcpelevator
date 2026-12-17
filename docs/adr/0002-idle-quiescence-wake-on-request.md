@@ -33,3 +33,7 @@ clear, and goes only when the server is deleted, so a server can keep an index o
 login on disk. And the startup health check runs on every activation, a wake included,
 before the held request is released, so a check that loads what the server needs
 doubles as a warm-up.
+
+Quiescence has two modes (`idle_mode`, per Server or the runtime default). `stop`,
+the default, is everything above. `park` keeps the processes, frozen, with their memory
+moved to disk, and the wake resumes them in place; ADR-0006 covers it.

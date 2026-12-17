@@ -11,7 +11,7 @@
 
 	const form = new InstanceForm(
 		s => ({ docker_runner: s.docker_runner, control_mcp: s.control_mcp,
-			idle_timeout_s: String(s.idle_timeout_s), usage_retention_days: String(s.usage_retention_days) }),
+			idle_timeout_s: String(s.idle_timeout_s), idle_mode: s.idle_mode, usage_retention_days: String(s.usage_retention_days) }),
 		d => ({ ...d, idle_timeout_s: duration(d.idle_timeout_s, 'Idle shutdown'), usage_retention_days: duration(d.usage_retention_days, 'Usage retention') })
 	);
 </script>
@@ -31,6 +31,15 @@
 			<p id="idle-help" class="text-sm text-ink-muted">Stop an idle server after this many seconds. Its next request wakes it. Use 0 to keep servers running.</p>
 			<input id="idle" aria-label="Default idle shutdown in seconds" aria-describedby="idle-help" type="text" inputmode="numeric" pattern="[0-9]+" required
 				bind:value={form.draft.idle_timeout_s} class="w-28 rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm tabular-nums" /> <span class="text-sm text-ink-muted">seconds</span>
+		</div>
+		<div id="idle-mode" class="space-y-2 p-5">
+			<label for="idle-mode-select" class="block text-sm font-semibold">Idle mode</label>
+			<p id="idle-mode-help" class="text-sm text-ink-muted">What going idle does to a server that doesn't set its own. Stop ends its processes. Park freezes them with their memory on disk, so the next request resumes them with their state. Park needs an x86-64 host and stops instead where it can't run.</p>
+			<select id="idle-mode-select" aria-describedby="idle-mode-help" bind:value={form.draft.idle_mode}
+				class="w-48 rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm">
+				<option value="stop">Stop</option>
+				<option value="park">Park in memory</option>
+			</select>
 		</div>
 		<div id="usage-retention" class="space-y-2 p-5">
 			<label for="retention" class="block text-sm font-semibold">Usage retention</label>

@@ -414,6 +414,24 @@ there, even when the startup takes longer than the idle window. What a server ke
 its state folder (see **Per-server state**) survives the stop, and a health check can
 warm it back up on the wake (see the health check above).
 
+**Park instead of stop.** Set **Idle mode** to `park` (globally in **Instance → Runtime**,
+runtime setting `idle_mode`, default `stop`; per server in the server form, blank =
+inherit) and going idle freezes the server's whole process tree, bridge included, in
+place. Its private memory is written to `<data_dir>/parked/<id>.mem` (root-only, 0600)
+and the kernel drops those pages, so the server holds almost no RAM. The next request
+writes the pages back and resumes the same processes, so whatever the server kept in
+memory survives and there is no cold start. It needs no extra privileges: mcpelevator
+traces its own child processes with ptrace, which Docker's default profile allows. The
+server API, `list_servers` and `server_health` show `parked`, the dump size and the last wake time.
+Limits: x86-64 only, shared memory stays resident, timers fire late after a long park
+(an upstream connection may need to reconnect), and the dump holds the server's
+secrets in plain form while it exists. A host that can't park (another architecture,
+Yama `ptrace_scope` 2 or 3, or a test park that doesn't leave its process intact) stops
+the server instead and logs why the first time a server would park. A wake that
+fails cold starts the server, and an edit to the launch config, a restart, a cache clear,
+disable or delete throws the parked state away. Parked state never survives a restart
+of mcpelevator. See [ADR-0006](docs/adr/0006-park-idle-servers-in-memory.md).
+
 A request waiting on a client's answer (see below) keeps the group members it reached
 running until it resumes or ends. Through `/s`, the control plane can't see a server
 waiting like this, so a server whose idle timeout is shorter than its client takes to

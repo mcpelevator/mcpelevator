@@ -1695,6 +1695,13 @@ def _validate_slug(session: Session, raw: str, *, current_id: str) -> str:
     return slug
 
 
+def normalize_idle_mode(value: Any) -> Optional[str]:
+    """A server's idle mode: ``None`` inherits the ``idle_mode`` setting."""
+    if value is None or value in runtime_settings.IDLE_MODES:
+        return value
+    raise ValueError(f"invalid idle_mode: {value!r} (stop or park)")
+
+
 def normalize_idle_timeout(value: Any) -> Optional[int]:
     """Canonicalize a server's idle-quiescence override: ``None`` inherits the global
     ``idle_timeout_s`` setting, ``0`` pins the server always-on, a positive int is the
@@ -2144,6 +2151,7 @@ def prepare_server(
     oauth_client_secret: Optional[str] = None,
     oauth_client_mode: str = "inherit",
     idle_timeout_s: Optional[int] = None,
+    idle_mode: Optional[str] = None,
     start_timeout_s: Optional[int] = None,
     repo_build_timeout_s: Optional[int] = None,
     health_check_tool: Optional[str] = None,
@@ -2230,6 +2238,7 @@ def prepare_server(
     if pin_mcp1:
         _require_pinnable_uvx(command, args)
     idle_timeout_s = normalize_idle_timeout(idle_timeout_s)
+    idle_mode = normalize_idle_mode(idle_mode)
     start_timeout_s = normalize_startup_timeout(start_timeout_s, "start_timeout_s")
     repo_build_timeout_s = normalize_startup_timeout(repo_build_timeout_s, "repo_build_timeout_s")
     disabled_tools = normalize_disabled_tools(disabled_tools)
@@ -2276,6 +2285,7 @@ def prepare_server(
         oauth_client_secret=oauth_client_secret,
         oauth_client_mode=oauth_client_mode,
         idle_timeout_s=idle_timeout_s,
+        idle_mode=idle_mode,
         start_timeout_s=start_timeout_s,
         repo_build_timeout_s=repo_build_timeout_s,
         health_check_tool=health_check_tool,
@@ -2328,6 +2338,7 @@ _MUTABLE_FIELDS = {
     # Like auth_provider, idle_timeout_s is enforced outside the bridge (by the
     # supervisor), so it's mutable without entering config_hash — no restart on change.
     "idle_timeout_s",
+    "idle_mode",
     # Startup deadlines: read by the supervisor when an activation starts, outside
     # config_hash — a change applies from the next start and never bounces a bridge.
     "start_timeout_s",
@@ -2354,6 +2365,7 @@ _BUILTIN_EDITABLE = {
     "normalize_schema_dialect",
     "auth_provider",
     "idle_timeout_s",
+    "idle_mode",
 }
 
 
@@ -2595,6 +2607,7 @@ def update_server(
         if server.pin_mcp1:
             _require_pinnable_uvx(server.command, server.args)
         server.idle_timeout_s = normalize_idle_timeout(server.idle_timeout_s)
+        server.idle_mode = normalize_idle_mode(server.idle_mode)
         server.start_timeout_s = normalize_startup_timeout(
             server.start_timeout_s, "start_timeout_s"
         )
@@ -2708,6 +2721,7 @@ def clone_server(
         oauth_client_secret=src.oauth_client_secret,
         oauth_client_mode=src.oauth_client_mode or "inherit",
         idle_timeout_s=src.idle_timeout_s,
+        idle_mode=src.idle_mode,
         start_timeout_s=src.start_timeout_s,
         repo_build_timeout_s=src.repo_build_timeout_s,
         health_check_tool=src.health_check_tool,

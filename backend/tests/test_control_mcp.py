@@ -1424,7 +1424,7 @@ def test_list_servers_brief_and_filters(client):
     _, brief = _call(client, "list_servers", {"brief": True})
     assert [set(item) for item in brief["items"]] == [
         {"id", "slug", "name", "runner", "enabled", "state", "tools_count", "last_error",
-         "rss_bytes", "processes"}
+         "rss_bytes", "processes", "parked"}
     ] * len(full["items"])
     assert [item["id"] for item in brief["items"]] == [item["id"] for item in full["items"]]
 

@@ -115,6 +115,12 @@ Typical flows:
   server (null when none is running); server_health does the same for one. Weigh
   them against get_usage with view "summary" when choosing idle timeouts or what to
   disable.
+- Keep a slow-starting server's state across idle periods: update_server with
+  idle_timeout_s and idle_mode "park" (or update_settings idle_mode for every
+  server that doesn't set its own). Going idle then freezes its processes with
+  their memory on disk, and the next request resumes them where they stopped.
+  list_servers and server_health report parked, parked_bytes and last_wake_at.
+  A host that can't park stops the server instead.
 - Keep results small on a large instance: get_usage with view "summary" (or
   "unused" for the servers with no tool calls), list_servers with brief true
   (state and enabled filter it), and get_server with include_tools false.

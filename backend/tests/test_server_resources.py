@@ -338,3 +338,34 @@ def test_a_credential_revoked_during_the_scan_is_refused(client, busy_server, mo
     monkeypatch.setattr(resources, "snapshot", revoke_then_read)
     path = "/api/servers" if route == "list" else f"/api/servers/{busy_server['id']}"
     assert client.get(path, headers=auth).status_code == 401
+
+
+@linux_only
+def test_a_parked_server_reports_parked_and_its_dump(client, busy_server, tmp_path):
+    """Issue #554: idle mode park keeps the processes, frozen, so the figures stay and
+    ``parked`` / ``parked_bytes`` / ``last_wake_at`` say what happened to them."""
+    from app.supervisor import park
+    from test_control_mcp import _call
+
+    sup = client.app.state.supervisor
+    sid = busy_server["id"]
+    unit = sup.units[sid]
+    sup._parked[sid] = park.park([unit.pid], tmp_path / "busy.mem")
+    unit.state = "idle"
+    sup._idle.add(sid)
+    try:
+        listed = client.get("/api/servers", headers=LOOPBACK).json()
+        row = next(item for item in listed if item["id"] == sid)
+        assert row["state"] == "idle" and row["parked"] is True
+        assert row["parked_bytes"] > 0 and row["processes"] == 3
+        assert row["last_wake_at"] is None
+
+        _, brief = _call(client, "list_servers", {"brief": True})
+        assert next(i for i in brief["items"] if i["id"] == sid)["parked"] is True
+        is_error, health = _call(client, "server_health", {"slug": busy_server["slug"]})
+        assert not is_error, health
+        assert health["status"] == "idle" and health["parked"] is True
+        assert health["parked_bytes"] == row["parked_bytes"]
+    finally:
+        assert park.wake(sup._parked.pop(sid))
+        sup._idle.discard(sid)

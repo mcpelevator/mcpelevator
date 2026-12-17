@@ -19,6 +19,9 @@ AuthProvider = Literal["inherit", "none", "bearer", "oauth"]
 # ('auto' = self-probe CIMD with DCR fallback, 'cimd'/'dcr' = explicit, probe-free).
 OauthClientMode = Literal["inherit", "auto", "cimd", "dcr"]
 EffectiveAuthProvider = Literal["none", "bearer", "oauth"]
+# What going idle does: "stop" ends the processes, "park" freezes them with their
+# memory on disk (ADR-0006). Per server, None inherits the `idle_mode` setting.
+IdleMode = Literal["stop", "park"]
 StartupPhase = Literal[
     "queued", "checkout", "setup", "bridge", "readiness", "health", "retry_wait"
 ]
@@ -117,6 +120,11 @@ class ServerSummary(BaseModel):
     # None when no bridge is live or the host has no /proc. Listing and detail only.
     rss_bytes: Optional[int] = None
     processes: Optional[int] = None
+    # Issue #554: an idle server parked in memory rather than stopped, the size of its
+    # dump on disk, and when it last woke from a park (this control plane's life only).
+    parked: bool = False
+    parked_bytes: Optional[int] = None
+    last_wake_at: Optional[datetime] = None
     tools_count: int = 0
     # The discovered tools' exposed names (after hiding and renames), for dashboard search.
     tool_names: list[str] = []
@@ -349,6 +357,7 @@ class ServerDetail(ServerSummary):
     oauth_status: OAuthStatus = OAuthStatus()
     # Idle quiescence: None = inherit the global `idle_timeout_s` setting; 0 = never.
     idle_timeout_s: Optional[int] = None
+    idle_mode: Optional[IdleMode] = None
     # Startup deadlines (seconds): None = inherit MCPE_START_TIMEOUT_S /
     # MCPE_REPO_BUILD_TIMEOUT_S.
     start_timeout_s: Optional[int] = None
@@ -442,6 +451,7 @@ class ServerCreate(BaseModel):
     # StrictInt: lax mode coerces a JSON `true` to 1, which would silently
     # configure a one-second shutdown instead of failing validation.
     idle_timeout_s: Optional[StrictInt] = None
+    idle_mode: Optional[IdleMode] = None
     # Startup deadlines in seconds (≥ 1): ``start_timeout_s`` bounds setup and readiness,
     # ``repo_build_timeout_s`` the checkout + post-clone build. None = the instance default.
     start_timeout_s: Optional[StrictInt] = None
@@ -518,6 +528,7 @@ class ServerUpdate(BaseModel):
     # global default" and is preserved by the PATCH handler (model_fields_set).
     # StrictInt so a JSON `true` can't lax-coerce to a 1-second shutdown.
     idle_timeout_s: Optional[StrictInt] = None
+    idle_mode: Optional[IdleMode] = None
     # Startup deadlines; an explicit null means "inherit the instance default", like
     # idle_timeout_s.
     start_timeout_s: Optional[StrictInt] = None
@@ -648,6 +659,7 @@ class SettingsInfo(BaseModel):
     oauth_scopes: list[str] = []
     # Default idle quiescence for servers whose idle_timeout_s is unset (0 = off).
     idle_timeout_s: int = 0
+    idle_mode: IdleMode = "stop"
     # How long per-server / per-tool usage counters are kept (0 = forever).
     usage_retention_days: int = 30
     upstream_oauth_client_mode: UpstreamOauthClientMode = "auto"
@@ -700,6 +712,7 @@ class SettingsUpdate(BaseModel):
     # Global default for idle quiescence in seconds (0 disables it). StrictInt so
     # a JSON `true` can't lax-coerce to a 1-second shutdown.
     idle_timeout_s: Optional[StrictInt] = None
+    idle_mode: Optional[IdleMode] = None
     # Usage-counter retention in days (0 keeps them forever). StrictInt for the same
     # reason as idle_timeout_s — a JSON `true` must not become a 1-day retention.
     usage_retention_days: Optional[StrictInt] = None

@@ -53,3 +53,5 @@ package = false
 asyncio_mode = "auto"
 pythonpath = ["."]
 testpaths = ["tests"]
+# A test stuck this long prints every thread's stack, so a hung CI run shows where.
+faulthandler_timeout = 300

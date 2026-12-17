@@ -35,7 +35,13 @@ One FastAPI process serves three surfaces in a single port (`backend/app/main.py
   it on the next `/s` request, holding the request until readiness (ADR-0002). A request
   counts as in flight from before its wake, and an open handshake-era session on `/s` (a
   response carried `mcp-session-id`, no `DELETE` yet, used within `_SESSION_ABANDON_S`)
-  holds idle off too (`Supervisor.has_open_session`); any unit stop clears its sessions.
+  holds idle off too (`Supervisor.has_open_session`); any unit stop clears its sessions. With
+  `idle_mode` `park` (per server, else the runtime setting; outside `config_hash`) the sweep
+  instead parks the whole unit tree (`supervisor/park.py`, ADR-0006): ptrace freezes it on one
+  tracer thread, private memory goes to a 0600 `<data_dir>/parked/<id>.mem`, an injected
+  `madvise` drops it, and the unit stays registered reading `idle`. The wake's reconcile pass
+  writes it back and detaches instead of a fresh activation. Every failure falls back to stop
+  (or a cold start), and any `_stop` discards a parked tree first.
 - **One bridge process per enabled server** (`bridge/`, `runners/`): each runs its own uvicorn on
   a loopback port hosting a FastMCP proxy of the stdio command (or an upstream HTTP/SSE URL),
   fault-isolated with a real PID and logs. When the server's `rest_openapi` exposure is on, the

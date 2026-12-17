@@ -81,6 +81,14 @@ class ProcessTable:
         it isn't in the table (it exited between the unit's check and the read)."""
         if root is None or root not in self._entries:
             return None
+        seen = self.members(root)
+        return Usage(
+            rss_bytes=sum(self._entries[pid].rss_bytes for pid in seen),
+            processes=len(seen),
+        )
+
+    def members(self, root: int) -> set[int]:
+        """The PIDs of ``root``'s processes (see the module docstring)."""
         seen: set[int] = set()
         stack = [root]
         while stack:
@@ -92,10 +100,7 @@ class ProcessTable:
             # A session this process leads (the bridge's own, or one a descendant
             # started with setsid) holds its orphans too.
             stack.extend(self._sessions.get(pid, ()))
-        return Usage(
-            rss_bytes=sum(self._entries[pid].rss_bytes for pid in seen),
-            processes=len(seen),
-        )
+        return seen
 
 
 def snapshot(proc: Optional[Path] = None) -> Optional[ProcessTable]:

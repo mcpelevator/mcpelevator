@@ -57,6 +57,10 @@ _Avoid_: Fallback name, secondary name
 The supervisor stopping an enabled Server's bridge after its idle window passes with no authenticated proxy traffic. The Server's observed state is `idle`: still desired, deliberately not running, and wakeable.
 _Avoid_: Sleep, suspend, pause
 
+**Park**:
+The `park` idle mode: idle quiescence that freezes the Server's whole process tree with ptrace and moves its private memory to a dump on disk instead of stopping it. A wake writes the memory back and resumes the same processes. Falls back to stopping where the host can't park, and to a cold start when a wake fails (ADR-0006).
+_Avoid_: Hibernate, checkpoint, suspend
+
 **Wake-on-request**:
 The proxy reactivating a quiesced Server when a request arrives for it, holding that request until the new activation is ready (or its startup window lapses).
 _Avoid_: Cold start, lazy start
