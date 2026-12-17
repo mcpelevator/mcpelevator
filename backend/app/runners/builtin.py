@@ -103,6 +103,9 @@ Typical flows:
   shown); so does moving a server's URL or Host if your account can't run local
   servers.
 - Try a tool: call_server_tool on a running server (not counted as usage).
+- Keep results small on a large instance: get_usage with view "summary" (or
+  "unused" for the servers with no tool calls), list_servers with brief true
+  (state and enabled filter it), and get_server with include_tools false.
 - Reach a server from a client: mint a token with create_token (scope "all", a
   server id, or "group:<name>"). The plaintext is returned once.
 - Connect an identity provider's SCIM client (admin): create_token with scope
