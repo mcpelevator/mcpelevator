@@ -3,6 +3,7 @@
 	import type { Snippet } from 'svelte';
 
 	import { cloneServer, deleteServer, errorMessage } from '#lib/api.js';
+	import { noResourcesReason, resourcesNote, serverResources } from '#lib/resources.js';
 	import { formatCountdown, formatElapsed } from '#lib/startup.js';
 	import type { ServerSummary } from '#lib/types.js';
 	import CopyButton from './CopyButton.svelte';
@@ -54,6 +55,8 @@
 	const startupCountdown = $derived(
 		startup ? formatCountdown(startup.next_retry_at ?? startup.deadline_at) : null
 	);
+
+	const resources = $derived(serverResources(server));
 
 	const endpointParts = $derived(server.urls.mcp?.match(/^(https?:\/\/[^/]+)(\/.*)$/));
 	const detailHref = $derived(`/server/${server.id}`);
@@ -198,6 +201,15 @@
 	</td>
 	<td><span class="mobile-label">Runner</span><RunnerBadge runner={server.runner} /></td>
 	<td class="tabular-nums"><span class="mobile-label">Tools</span>{server.tools_count}</td>
+	<td class="tabular-nums">
+		<span class="mobile-label">Memory</span>
+		{#if resources}
+			<span class="whitespace-nowrap" title={resourcesNote(server.runner)}>{resources.memory}</span>
+			<span class="block text-xs">{resources.processes}</span>
+		{:else}
+			<span title={noResourcesReason(server)}><span aria-hidden="true">—</span><span class="sr-only">{noResourcesReason(server)}</span></span>
+		{/if}
+	</td>
 	<td class="tabular-nums">
 		<span class="mobile-label">Calls · 24h</span>
 		{#if dailyCalls === undefined}
