@@ -112,6 +112,11 @@ class ServerSummary(BaseModel):
     last_error: Optional[str] = None
     pid: Optional[int] = None
     port: Optional[int] = None
+    # Issue #551: resident memory (RSS, bytes) summed over the live bridge and every
+    # process under it, and how many processes that is (app.supervisor.resources).
+    # None when no bridge is live or the host has no /proc. Listing and detail only.
+    rss_bytes: Optional[int] = None
+    processes: Optional[int] = None
     tools_count: int = 0
     # The discovered tools' exposed names (after hiding and renames), for dashboard search.
     tool_names: list[str] = []

@@ -105,7 +105,10 @@ _DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint":
 ServerState = Literal["stopped", "starting", "running", "unhealthy", "failed", "stopping", "idle"]
 
 # What ``list_servers(brief=True)`` keeps of each server.
-_BRIEF_SERVER_FIELDS = ("id", "slug", "name", "runner", "enabled", "state", "tools_count", "last_error")
+_BRIEF_SERVER_FIELDS = (
+    "id", "slug", "name", "runner", "enabled", "state", "tools_count", "last_error",
+    "rss_bytes", "processes",
+)
 
 # What ``get_usage`` keeps of the instance totals in its "summary" and "unused" views.
 _USAGE_TOTALS = ("since", "tool_calls", "other_requests", "last_call_at", "active_servers")
@@ -211,8 +214,18 @@ def build(app: FastAPI) -> "_Gate":
 
     @mcp.tool(annotations=_READ)
     async def server_health(slug: str) -> Any:
-        """Health of one server by slug (its live state and readiness)."""
-        return await api("GET", f"/api/health/{_seg(slug)}")
+        """Health of one server by slug: its live state and readiness, plus
+        ``rss_bytes`` and ``processes``, its memory and process count (see
+        ``list_servers``)."""
+        health = await api("GET", f"/api/health/{_seg(slug)}")
+        # The /api/health route is a balancer probe and stays coarse (no inventory
+        # detail), so the figures come from the server's own gated detail route.
+        with Session(get_engine()) as session:
+            row = repo.get_server_by_slug(session, slug)
+        if row is None:
+            return health
+        detail = await api("GET", f"/api/servers/{_seg(row.id)}")
+        return {**health, "rss_bytes": detail.get("rss_bytes"), "processes": detail.get("processes")}
 
     @mcp.tool(annotations=_READ)
     async def get_settings() -> Any:
@@ -341,10 +354,17 @@ def build(app: FastAPI) -> "_Gate":
         enabled: Optional[bool] = None,
     ) -> Any:
         """Every server visible to the caller, with id, slug, runner, enabled flag,
-        live state, endpoint URLs, and discovered tool names. ``brief`` returns only
-        id, slug, name, runner, enabled, state, tools_count and last_error for each, which
-        stays small on an instance with many servers or tools. ``state`` and ``enabled``
-        keep only the servers that match."""
+        live state, endpoint URLs, discovered tool names, and memory use. ``brief``
+        returns only id, slug, name, runner, enabled, state, tools_count, last_error,
+        rss_bytes and processes for each, which stays small on an instance with many
+        servers or tools. ``state`` and ``enabled`` keep only the servers that match.
+
+        ``rss_bytes`` is the resident memory of the server's bridge and every process
+        under it (its stdio child and whatever that starts), summed, and ``processes``
+        how many there are; both are null while no bridge is running (stopped, idle,
+        starting, failed). Pages shared between processes count once per process, so
+        the sum can be more than stopping the server frees. A docker server's container
+        runs under the Docker daemon, so only its ``docker run`` client is counted."""
         data = await api("GET", "/api/servers")
         if not brief and state is None and enabled is None:
             return data

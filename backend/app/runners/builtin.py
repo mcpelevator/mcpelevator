@@ -103,6 +103,11 @@ Typical flows:
   shown); so does moving a server's URL or Host if your account can't run local
   servers.
 - Try a tool: call_server_tool on a running server (not counted as usage).
+- Find the servers using the most memory: list_servers with brief true reports
+  rss_bytes (the bridge plus everything under it) and processes for each running
+  server (null when none is running); server_health does the same for one. Weigh
+  them against get_usage with view "summary" when choosing idle timeouts or what to
+  disable.
 - Keep results small on a large instance: get_usage with view "summary" (or
   "unused" for the servers with no tool calls), list_servers with brief true
   (state and enabled filter it), and get_server with include_tools false.
