@@ -744,6 +744,7 @@
 							<th scope="col">State</th>
 							<th scope="col">Runner</th>
 							<th scope="col">Tools</th>
+							<th scope="col">Memory</th>
 							<th scope="col">Calls · 24h</th>
 							<th scope="col">Auth</th>
 							<th scope="col" class="text-right">Actions</th>
