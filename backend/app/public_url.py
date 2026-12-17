@@ -95,6 +95,20 @@ async def _check_https(url: httpx.URL, key: bytes) -> tuple[str, str]:
                     extensions={"sni_hostname": host},
                     timeout=httpx.Timeout(3, connect=3 if last else 1),
                 ) as response:
+                    if response.status_code in (401, 403):
+                        # mcpelevator never answers its own /api/health with 401/403, so
+                        # this came from a sign-in or access layer in front of it. Something
+                        # is serving the URL, but the proof below can't be read through that
+                        # layer, so this is neither "reachable" (unproven: the layer answers
+                        # even when mcpelevator is down) nor "unreachable".
+                        return (
+                            "auth_required",
+                            f"The public URL answered HTTP {response.status_code}, so the address "
+                            "is up, but a sign-in layer in front of it stopped the check before "
+                            "it reached this installation. Allow unauthenticated requests to "
+                            f"{url.path} through that layer to confirm this installation is "
+                            "behind the URL.",
+                        )
                     if response.status_code != 200:
                         return (
                             "unreachable",

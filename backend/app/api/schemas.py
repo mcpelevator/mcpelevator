@@ -284,7 +284,7 @@ class InstanceUsage(BaseModel):
 
 class PublicUrlCheck(BaseModel):
     url: str
-    status: Literal["unchecked", "reachable", "unreachable", "not_https"]
+    status: Literal["unchecked", "reachable", "auth_required", "unreachable", "not_https"]
     reason: str = ""
     checked_at: datetime | None = None
 
