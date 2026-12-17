@@ -184,3 +184,48 @@ def test_discard_kills_the_parked_tree(child, tmp_path):
     park.discard(parked)
     assert not dump.exists()
     assert child.proc.wait(timeout=10) == -signal.SIGKILL
+
+
+_ODD = r"""
+import ctypes, mmap, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.madvise.argtypes = libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+P, n = mmap.PAGESIZE, 64 * mmap.PAGESIZE
+def region(fill):
+    a = libc.mmap(None, n, 3, 0x22, -1, 0)  # PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS
+    ctypes.memset(a, fill, n)
+    return a
+guarded, hidden = region(7), region(9)
+assert libc.madvise(guarded + 8 * P, P, 102) == 0, ctypes.get_errno()  # MADV_GUARD_INSTALL
+assert libc.mprotect(hidden, n, 0) == 0
+print(guarded, hidden, flush=True)
+for line in sys.stdin:
+    libc.mprotect(hidden, n, 1)
+    seen = ctypes.string_at(guarded, 8 * P).count(7) + ctypes.string_at(guarded + 9 * P, n - 9 * P).count(7)
+    print(seen, ctypes.string_at(hidden, n).count(9), flush=True)
+"""
+
+
+def test_guard_pages_and_unreadable_regions_stay_out_of_the_dump(tmp_path):
+    # Newer glibc guards thread stacks with MADV_GUARD_INSTALL: the guard page reads
+    # as swapped in pagemap but faults on read, which failed every park on CI. A
+    # region the process can't read itself needs a forced read that some kernels
+    # refuse. Both stay resident and out of the dump; the rest of the tree parks.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _ODD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    try:
+        guarded, hidden = map(int, proc.stdout.readline().split())
+        parked = park.park([proc.pid], str(tmp_path / "odd.mem"))
+        assert not any(r[0] <= hidden < r[1] for r in parked.regions[proc.pid])
+        assert any(r[0] <= guarded < r[1] for r in parked.regions[proc.pid])
+        assert park.wake(parked)
+        proc.stdin.write("sum\n")
+        proc.stdin.flush()
+        page = os.sysconf("SC_PAGE_SIZE")
+        assert proc.stdout.readline().split() == [str(63 * page), str(64 * page)]
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)

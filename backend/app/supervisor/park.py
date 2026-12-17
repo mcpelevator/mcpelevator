@@ -39,6 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Sequence
 
+from app.supervisor import resources
+
 _libc = ctypes.CDLL(None, use_errno=True)
 _libc.ptrace.restype = ctypes.c_long
 _libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
@@ -60,6 +62,9 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 _PM_PRESENT = 1 << 63
 _PM_SWAPPED = 1 << 62
 _PM_FILE = 1 << 61  # a file page or shared anon: the kernel can bring it back itself
+# A guard marker (MADV_GUARD_INSTALL, which glibc uses for thread stack guards): it
+# reads as swapped, holds no data, faults on any read, and MADV_DONTNEED keeps it.
+_PM_GUARD = 1 << 58
 _CHUNK = 512  # pages per pagemap read
 _ZERO_PAGEMAP = bytes(_CHUNK * 8)
 # Kernel-provided mappings: no memory of the process's own lives there.
@@ -94,7 +99,7 @@ class Parked:
 
     path: str
     threads: dict[int, int] = field(default_factory=dict)  # tid -> process id
-    regions: dict[int, list[tuple[int, int, bool]]] = field(default_factory=dict)
+    regions: dict[int, list[tuple[int, int, bool, str]]] = field(default_factory=dict)
     # process id -> (address, dump offset, length) of every page run written to the dump
     segments: dict[int, list[tuple[int, int, int]]] = field(default_factory=dict)
     regs: dict[int, _Regs] = field(default_factory=dict)  # tid -> registers to restore
@@ -143,19 +148,10 @@ def _ppid(pid: int) -> int:
 
 
 def _tree(roots: Sequence[int]) -> list[int]:
-    children: dict[int, list[int]] = {}
-    for name in os.listdir("/proc"):
-        if name.isdigit():
-            with contextlib.suppress(OSError, ValueError):
-                children.setdefault(_ppid(int(name)), []).append(int(name))
-    found: list[int] = []
-    stack = [pid for pid in roots if os.path.exists(f"/proc/{pid}")]
-    while stack:
-        pid = stack.pop()
-        if pid not in found:
-            found.append(pid)
-            stack.extend(children.get(pid, ()))
-    return found
+    table = resources.snapshot()
+    if table is None:
+        return []
+    return sorted(set().union(*(table.members(pid) for pid in roots)))
 
 
 def _threads(pid: int) -> list[int]:
@@ -165,17 +161,29 @@ def _threads(pid: int) -> list[int]:
         return []
 
 
-def _regions(pid: int) -> list[tuple[int, int, bool]]:
-    """``(start, end, anonymous)`` of every private mapping worth dumping."""
-    out = []
-    with open(f"/proc/{pid}/maps") as f:
+def _regions(pid: int) -> list[tuple[int, int, bool, str]]:
+    """``(start, end, anonymous, maps line)`` of every private mapping whose pages the
+    process can read through its own permissions. The rest stay resident and out of
+    the dump: kernel mappings, I/O and PFN maps (``io``/``pf``, which /proc/<pid>/mem
+    refuses), and regions without read permission (readable only by a forced access
+    some kernels refuse)."""
+    out, header = [], None
+    with open(f"/proc/{pid}/smaps") as f:
         for line in f:
-            parts = line.split(maxsplit=5)
-            path = parts[5].strip() if len(parts) > 5 else ""
-            if parts[1][3] != "p" or path in _SPECIAL:
-                continue
-            start, end = (int(x, 16) for x in parts[0].split("-"))
-            out.append((start, end, parts[4] == "0"))
+            if line.startswith("VmFlags:"):
+                parts = header.split(maxsplit=5)
+                path = parts[5].strip() if len(parts) > 5 else ""
+                flags = set(line.split()[1:])
+                if (
+                    parts[1][0] == "r"
+                    and parts[1][3] == "p"
+                    and path not in _SPECIAL
+                    and not flags & {"io", "pf"}
+                ):
+                    start, end = (int(x, 16) for x in parts[0].split("-"))
+                    out.append((start, end, parts[4] == "0", header.strip()))
+            elif not line.split(maxsplit=1)[0].endswith(":"):
+                header = line
     return out
 
 
@@ -238,11 +246,15 @@ def _dump(parked: Parked, out) -> None:
         with open(f"/proc/{pid}/pagemap", "rb", buffering=0) as pagemap, open(
             f"/proc/{pid}/mem", "rb", buffering=0
         ) as mem:
-            for start, end, anonymous in regions:
-                for addr, data in _pages(pagemap.fileno(), mem.fileno(), start, end, anonymous):
-                    out.write(data)
-                    segments.append((addr, parked.bytes, len(data)))
-                    parked.bytes += len(data)
+            for start, end, anonymous, line in regions:
+                try:
+                    for addr, data in _pages(pagemap.fileno(), mem.fileno(), start, end, anonymous):
+                        out.write(data)
+                        segments.append((addr, parked.bytes, len(data)))
+                        parked.bytes += len(data)
+                except OSError as exc:
+                    # An eligible page we can't read: abort, naming the region.
+                    raise ParkError(f"cannot read process {pid} region [{line}]: {exc}") from exc
     out.flush()
 
 
@@ -259,14 +271,14 @@ def _pages(pagemap: int, mem: int, start: int, end: int, anonymous: bool):
         entries = struct.unpack(f"<{len(raw) // 8}Q", raw)
         run = None
         for i, entry in enumerate((*entries, 0)):
-            keep = entry & (_PM_PRESENT | _PM_SWAPPED) and not entry & _PM_FILE
+            keep = entry & (_PM_PRESENT | _PM_SWAPPED) and not entry & (_PM_FILE | _PM_GUARD)
             if keep and run is None:
                 run = i
             elif not keep and run is not None:
                 addr = (first + offset + run) * PAGE
                 data = os.pread(mem, (i - run) * PAGE, addr)
                 if len(data) != (i - run) * PAGE:
-                    raise ParkError(f"short read at {addr:#x}")
+                    raise ParkError(f"short read at {addr:#x} in [{start:#x}-{end:#x}]")
                 yield from (_nonzero(addr, data) if anonymous else [(addr, data)])
                 run = None
 
@@ -291,7 +303,7 @@ def _drop(parked: Parked) -> None:
         )
         regs = parked.regs[tid] = _getregs(tid)
         syscall = _vdso_syscall(pid)
-        for start, end, _ in regions:
+        for start, end, _, _ in regions:
             if _madvise(tid, regs, syscall, start, end - start, parked) != 0:
                 parked.madvise_failures += 1  # the pages stay; the dump still has them
         _setregs(tid, regs)
