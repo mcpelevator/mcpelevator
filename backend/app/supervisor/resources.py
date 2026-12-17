@@ -8,8 +8,9 @@ therefore:
 
 - the bridge and its descendants by parent PID, which also follows a grandchild that
   called ``setsid`` into a session of its own, and
-- every process whose session id is the bridge's PID, which also follows a grandchild
-  whose parent exited (it is reparented to PID 1 or a subreaper but keeps its session).
+- every process in a session that the bridge or one of those descendants leads, which
+  also follows a process whose parent exited (it is reparented to PID 1 or a subreaper
+  but keeps its session).
 
 One read of ``/proc`` serves every server in a listing (``snapshot``), and the figures
 are RSS summed over those processes. Pages two processes share (a shared library, a
@@ -81,13 +82,16 @@ class ProcessTable:
         if root is None or root not in self._entries:
             return None
         seen: set[int] = set()
-        stack = [root, *self._sessions.get(root, ())]
+        stack = [root]
         while stack:
             pid = stack.pop()
             if pid in seen or pid not in self._entries:
                 continue
             seen.add(pid)
             stack.extend(self._children.get(pid, ()))
+            # A session this process leads (the bridge's own, or one a descendant
+            # started with setsid) holds its orphans too.
+            stack.extend(self._sessions.get(pid, ()))
         return Usage(
             rss_bytes=sum(self._entries[pid].rss_bytes for pid in seen),
             processes=len(seen),

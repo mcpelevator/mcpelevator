@@ -74,6 +74,24 @@ def test_a_bridge_owns_its_tree_and_its_session(tmp_path):
     assert table.usage(None) is None
 
 
+def test_an_orphan_in_a_descendants_own_session_is_counted(tmp_path):
+    """A child that calls setsid leads its own session; a worker it started that is then
+    reparented to init keeps that session, and is found through the child."""
+    proc = _fake_proc(
+        tmp_path,
+        [
+            (1, 0, 1, 10),
+            (100, 1, 100, 30),  # bridge
+            (200, 100, 200, 20),  # child that called setsid
+            (201, 1, 200, 5),  # its worker, orphaned to init
+            (300, 1, 300, 8),  # an unrelated session
+        ],
+    )
+    table = resources.snapshot(proc)
+    assert table is not None
+    assert table.usage(100) == resources.Usage(rss_bytes=(30 + 20 + 5) * PAGE, processes=3)
+
+
 def test_a_command_name_with_spaces_and_parentheses_parses(tmp_path):
     proc = _fake_proc(tmp_path, [(10, 1, 10, 3), (11, 10, 10, 4)], p11="node (worker) x)")
     table = resources.snapshot(proc)
