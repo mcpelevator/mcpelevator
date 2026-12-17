@@ -274,6 +274,13 @@ async def proxy(slug: str, path: str, request: Request) -> Response:
     except Exception:
         logger.exception("usage accounting failed for %s", slug)
 
+    # A handshake-era session holds idle off until its DELETE (or until abandoned);
+    # sessionless traffic carries no id and needs nothing here.
+    if request.method == "DELETE" and (session_id := request.headers.get("mcp-session-id")):
+        sup.session_closed(server.id, session_id)
+    elif session_id := upstream.headers.get("mcp-session-id"):
+        sup.session_opened(server.id, session_id)
+
     resp_headers = {
         k: v for k, v in upstream.headers.items()
         if k.lower() not in _HOP and k.lower() != "content-encoding"

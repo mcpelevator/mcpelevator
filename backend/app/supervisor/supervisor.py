@@ -45,6 +45,11 @@ _PS_FORMAT = '{{.ID}} {{.Label "' + LABEL_KEY + '"}}'
 _TEARDOWN_RETRY_MIN_S = 1.0
 _TEARDOWN_RETRY_MAX_S = 60.0
 
+# ponytail: a session no response has carried for an hour stops holding idle off, since
+# clients often never send DELETE. A client that really waits longer than this between
+# calls loses its session to the next idle stop; raise it if that turns out to be common.
+_SESSION_ABANDON_S = 3600
+
 
 class _Quarantine(NamedTuple):
     """A unit whose teardown failed: when its stop may be retried, and the delay that
@@ -98,6 +103,10 @@ class Supervisor:
         self._last_activity: dict[str, datetime] = {}
         self._idle: set[str] = set()
         self._in_flight: dict[str, int] = {}
+        # Handshake-era MCP sessions open on /s per server (session id -> when a response
+        # last carried it). A session sits between requests with no stream open, and it
+        # lives in the bridge, so the idle sweep must not stop the bridge under it.
+        self._sessions: dict[str, dict[str, datetime]] = {}
         # Units whose ``stop()`` RAISED and were put back (see ``_stop``). The unit is
         # registered but its process may still be alive, and its state ("stopping")
         # matches none of the re-derive branches in the sweep — so the id is quarantined
@@ -199,6 +208,27 @@ class Supervisor:
             self._in_flight.pop(server_id, None)
         self.mark_activity(server_id)
 
+    def session_opened(self, server_id: str, session_id: str) -> None:
+        """A proxied response carried ``mcp-session-id``: that session is open (or still
+        in use) on this server's bridge."""
+        self._sessions.setdefault(server_id, {})[session_id] = utcnow()
+
+    def session_closed(self, server_id: str, session_id: str) -> None:
+        """The client ended the session with a DELETE."""
+        self._sessions.get(server_id, {}).pop(session_id, None)
+
+    def has_open_session(self, server_id: str) -> bool:
+        """Whether a client still holds a session on this server's bridge. One that no
+        response has carried for ``_SESSION_ABANDON_S`` is dropped as abandoned."""
+        sessions = self._sessions.get(server_id)
+        if not sessions:
+            return False
+        cutoff = utcnow() - timedelta(seconds=_SESSION_ABANDON_S)
+        for session_id, seen in list(sessions.items()):
+            if seen < cutoff:
+                del sessions[session_id]
+        return bool(sessions)
+
     def is_idle(self, server_id: str) -> bool:
         return server_id in self._idle
 
@@ -243,6 +273,8 @@ class Supervisor:
             raise
 
     async def _stop(self, server_id: str) -> None:
+        # Its clients' sessions die with the bridge, whatever stops it.
+        self._sessions.pop(server_id, None)
         unit = self.units.pop(server_id, None)
         if unit is None:
             self._teardown_failed.pop(server_id, None)
@@ -564,8 +596,8 @@ class Supervisor:
                 self._idle.discard(server_id)
 
             # Idle sweep: a RUNNING unit whose idle window (per-server override, else
-            # the global default; 0 = never) has passed with no proxy traffic AND no
-            # request/stream still in flight is quiesced — bridge stopped, state
+            # the global default; 0 = never) has passed with no proxy traffic, no
+            # request/stream still in flight AND no MCP session open is quiesced — bridge stopped, state
             # "idle", tools kept for the UI. The proxy wakes it on the next /s request.
             timeout = (
                 server.idle_timeout_s if server.idle_timeout_s is not None else default_idle
@@ -589,6 +621,7 @@ class Supervisor:
                     or (unit.state == "unhealthy" and getattr(unit, "health_failing", False))
                 )
                 and self._in_flight.get(server_id, 0) == 0
+                and not self.has_open_session(server_id)
             ):
                 last = self._last_activity.get(server_id)
                 if last is not None and (now - last).total_seconds() >= timeout:
