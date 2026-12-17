@@ -47,6 +47,7 @@ from app.api.schemas import (
     ServerCreate,
     ServerDetail,
     ServerSummary,
+    ServerWritten,
     ServerUpdate,
     ServerUsage,
     StartupFloor,
@@ -326,6 +327,18 @@ def _summary(server: Server, sup, session: Session, base: str, live=None) -> Ser
     )
 
 
+def _written(
+    server: Server, sup, session: Session, base: str, principal: Principal
+) -> ServerWritten:
+    """A create/update response: the summary plus issue #548's warning when an idle
+    timeout applies to a group member. Admins only, since groups are theirs to see."""
+    warning = group_registry.idle_drop_warning(session, server) if principal.is_admin else None
+    return ServerWritten(
+        **_summary(server, sup, session, base).model_dump(),
+        warnings=[warning] if warning else [],
+    )
+
+
 def _oauth_signature(server: Server) -> tuple:
     """The OAuth-affecting config of a server. When this changes across a PATCH, the
     stored tokens (for the old upstream/provider/client) must be discarded."""
@@ -570,7 +583,7 @@ def import_detached_definition(
     return _summary(server, request.app.state.supervisor, session, copy_base_url(request))
 
 
-@router.post("/servers", response_model=ServerSummary, status_code=201)
+@router.post("/servers", response_model=ServerWritten, status_code=201)
 async def create_server(
     payload: ServerCreate,
     request: Request,
@@ -586,7 +599,7 @@ async def create_server(
         session (Session): Database session.
     
     Returns:
-        ServerSummary: The created server summary.
+        ServerWritten: The created server summary, plus any warnings for the operator.
     """
     fields = payload.model_dump()
     # Provenance: only a "catalog:<id>" (a registry install) or "github:<owner>/<repo>" (an
@@ -622,7 +635,7 @@ async def create_server(
     sup = request.app.state.supervisor
     if server.enabled:
         sup.request_activation(server.id)
-    return _summary(server, sup, session, copy_base_url(request))
+    return _written(server, sup, session, copy_base_url(request), principal)
 
 
 @router.get("/servers/{server_id}", response_model=ServerDetail)
@@ -646,6 +659,10 @@ async def get_server(
         if (scope := _comparison_scope(server, tool, principal)) else tool
         for tool in detail.tools
     ]
+    if principal.is_admin:
+        # Issue #548: the edit form warns that an idle timeout takes a member out of
+        # these. Groups are admin-owned, so a member never learns their names.
+        detail.groups = group_registry.groups_of(session, server.id)
     return detail
 
 
@@ -685,7 +702,7 @@ async def get_server_usage(
     return ServerUsage(server_id=resolved_id, **payload)
 
 
-@router.patch("/servers/{server_id}", response_model=ServerSummary)
+@router.patch("/servers/{server_id}", response_model=ServerWritten)
 async def update_server(
     server_id: str,
     payload: ServerUpdate,
@@ -915,7 +932,7 @@ async def update_server(
     owner_changed = owner_change_requested and owner_at_entry != new_owner
     if not auth_changed and (owner_changed or changes.keys() & {"mcp_http", "slug"}):
         await resync_groups(request)  # membership/namespace changed — no async gap
-    return _summary(server, sup, session, copy_base_url(request))
+    return _written(server, sup, session, copy_base_url(request), principal)
 
 
 def _prune_then_delete(session: Session, server_id: str, principal: Principal) -> bool:

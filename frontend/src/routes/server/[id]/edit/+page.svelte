@@ -229,6 +229,7 @@
 			mode="edit"
 			{initial}
 			oauthHasSecret={server.oauth_has_client_secret}
+			groups={server.groups ?? []}
 			busy={saving}
 			error={saveError}
 			submitLabel="Save changes"

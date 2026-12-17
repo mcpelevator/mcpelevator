@@ -32,14 +32,14 @@ const summaries = servers.map((server): ServerSummary => ({
 let app: ReturnType<typeof mount> | undefined;
 
 function render(role: 'admin' | 'member' = 'admin', publicUrl = () => endpoint,
-	readGroups?: () => Response | Promise<Response> | undefined) {
+	readGroups?: () => Response | Promise<Response> | undefined, serverRows: ServerSummary[] = summaries) {
 	let groups = [group];
 	const groupPath = '/api/groups/research';
 	const responses: Record<string, unknown> = {
 		'/api/auth/status': { enforced: true, authenticated: true, user: { role, name: 'Taylor' } },
 		'/api/health': { status: 'ok', version: 'dev' },
 		'/api/settings': { default_auth_provider: 'none' },
-		'/api/servers': summaries
+		'/api/servers': serverRows
 	};
 	const fetch = vi.fn(async (url: string, init?: RequestInit) => {
 		if (url === '/api/shell/summary') {
@@ -232,4 +232,26 @@ it('restarts the enabled group members and reports the result', async () => {
 		expect(restarts()).toEqual([['/api/groups/research/restart', expect.objectContaining({ method: 'POST' })]]);
 		expect(document.body.textContent).toContain('Restarting 1 member of research.');
 	});
+});
+
+it('names the members an idle timeout takes out of the group (issue #548)', async () => {
+	const rows = summaries.map((s): ServerSummary => (s.id === 's-docs' ? { ...s, state: 'idle' } : s));
+	render('admin', undefined, () => Response.json([{
+		...group,
+		idle_members: ['s-docs'],
+		idle_timeout_members: ['s-docs', 's-search']
+	}]), rows);
+	const notice = () => document.querySelector<HTMLElement>('[data-testid="group-idle-notice"]');
+	await vi.waitFor(() => expect(notice()).not.toBeNull());
+	const text = notice()!.textContent!.replace(/\s+/g, ' ');
+	expect(text).toContain('Idle, so not in this group right now: Docs.');
+	expect(text).toContain("Requests to this group don't wake it");
+	// Search has a timeout but is running: it's named as one that will leave.
+	expect(text).toContain('Leaves this group when idle: Search.');
+});
+
+it('shows no idle notice when no member idles', async () => {
+	render();
+	await vi.waitFor(() => expect(document.querySelector('main')!.textContent).toContain(endpoint));
+	expect(document.querySelector('[data-testid="group-idle-notice"]')).toBeNull();
 });

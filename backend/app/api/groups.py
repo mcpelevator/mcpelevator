@@ -72,10 +72,34 @@ def _delete_group_and_tokens(session: Session, name: str, principal: Principal) 
         return True
 
 
+def _info(request: Request, session: Session, name: str, members) -> GroupInfo:
+    """One group as the API reports it, with the members an idle timeout takes out of
+    its bundle (issue #548): a group mounts only running members, and /g traffic never
+    wakes an idle one (ADR-0002)."""
+    sup = request.app.state.supervisor
+    idle: list[str] = []
+    timed: list[str] = []
+    for server_id in registry.resolve(session, name) or []:
+        server = repo.get_server(session, server_id)
+        if server is None or not server.enabled:
+            continue
+        if sup.is_idle(server_id):
+            idle.append(server_id)
+        if registry.effective_idle_timeout(session, server) > 0:
+            timed.append(server_id)
+    return GroupInfo(
+        name=name,
+        members=members,
+        url=_url(request, name),
+        idle_members=idle,
+        idle_timeout_members=timed,
+    )
+
+
 @router.get("/groups", response_model=list[GroupInfo])
 async def list_groups(request: Request, session: Session = Depends(get_session)):
     return [
-        GroupInfo(name=name, members=members, url=_url(request, name))
+        _info(request, session, name, members)
         for name, members in registry.read(session).items()
     ]
 
@@ -103,7 +127,7 @@ async def upsert_group(
     except ValueError as exc:  # bad name grammar or an unknown member id
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await resync_groups(request)
-    return GroupInfo(name=name, members=stored[name], url=_url(request, name))
+    return _info(request, session, name, stored[name])
 
 
 @router.post("/groups/{name}/restart", response_model=GroupRestart)

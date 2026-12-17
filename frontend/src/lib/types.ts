@@ -248,6 +248,9 @@ export interface OAuthStatus {
 // Superset of ServerSummary returned by GET /api/servers/{id}.
 export interface ServerDetail extends ServerSummary {
 	public_url_check?: PublicUrlCheck | null;
+	/** Admins only (issue #548): the groups this server is a member of. A member always
+	 * reads []; absent on an older backend. */
+	groups?: string[];
 	execution?: 'detached' | 'plugin-backed' | null;
 	missing_bindings?: string[];
 	command: string;
@@ -678,6 +681,12 @@ export interface GroupInfo {
 	members: GroupMembers;
 	/** Read-only, derived by the backend: the copyable /g/<name>/mcp URL. */
 	url: string;
+	/** Issue #548: enabled members idle right now, so missing from this group's tools
+	 * (group traffic doesn't wake them). Absent on an older backend. */
+	idle_members?: string[];
+	/** Enabled members with an idle timeout (their own or the global default): each
+	 * leaves this group whenever it goes idle. Absent on an older backend. */
+	idle_timeout_members?: string[];
 }
 
 /** Result of POST /api/groups/{name}/restart. A group owns no process of its own, so

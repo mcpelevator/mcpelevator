@@ -382,7 +382,12 @@ Set the global default in **Instance → Runtime → Idle shutdown** (`idle_time
 and override it per server in the server form (blank = inherit, `0` = pin the server
 always-on). Idle servers report a passing `/api/health/{slug}` status (`"idle"`) so
 load balancers don't eject a deliberately-sleeping endpoint. Group (`/g`) traffic
-counts as activity for the group's members, but doesn't wake already-idle ones.
+counts as activity for the group's members, but doesn't wake already-idle ones, so an
+idle member drops out of its groups' tools until a direct `/s/<slug>` request wakes it.
+Keep a server that clients reach only through a group at `0`. The server form, the
+`update_server` response (`warnings`) and the Groups page all point this out, and
+`GET /api/groups` lists each group's `idle_members` (idle now, not mounted) and
+`idle_timeout_members` (will leave the group whenever they go idle).
 A request waiting on a client's answer (see below) keeps the group members it reached
 running until it resumes or ends. Through `/s`, the control plane can't see a server
 waiting like this, so a server whose idle timeout is shorter than its client takes to

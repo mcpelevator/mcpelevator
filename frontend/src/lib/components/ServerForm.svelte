@@ -49,7 +49,8 @@
 		submitLabel,
 		onsubmit,
 		oncancel,
-		generalExtra
+		generalExtra,
+		groups = []
 	}: {
 		mode?: Mode;
 		/** Prefill values (edit) or partial defaults (create). `slug` is only used
@@ -69,6 +70,9 @@
 		oncancel?: () => void;
 		/** Extra fields the page owns (e.g. the server's owner), shown at the end of General. */
 		generalExtra?: Snippet;
+		/** Edit mode, admins: the groups this server is a member of (issue #548), so the
+		 * idle field can warn that going idle takes it out of them. */
+		groups?: string[];
 	} = $props();
 
 	// Whether the (root-equivalent, opt-in) docker runner is enabled. Fetched once; when
@@ -488,6 +492,14 @@
 	const idleTimeoutValid = $derived(
 		idleTimeoutText.trim() === '' || /^\d+$/.test(idleTimeoutText.trim())
 	);
+	// Issue #548: a group serves only RUNNING members and group traffic never wakes an
+	// idle one, so an idle timeout on a member takes it out of its groups while idle.
+	const idleDropsGroups = $derived.by(() => {
+		if (groups.length === 0 || !idleTimeoutValid) return false;
+		const text = idleTimeoutText.trim();
+		const secs = text === '' ? (defaults?.idle ?? 0) : Number(text);
+		return secs > 0;
+	});
 	// Startup deadlines: blank = inherit; otherwise 1 second to a day (the backend's range).
 	const MAX_STARTUP_TIMEOUT_S = 86400;
 	const startupTimeoutValid = (text: string) => {
@@ -2362,6 +2374,20 @@
 				held in memory. The next request to its endpoint wakes it. Leave blank to inherit the
 				global value. Enter <code class="font-mono text-[var(--color-ink-muted)]">0</code> to disable idle shutdown.
 			</p>
+			{#if idleDropsGroups}
+				<p
+					class="rounded-lg border px-3 py-2 text-xs leading-relaxed text-[var(--color-ink)]"
+					style="border-color: color-mix(in oklab, var(--color-state-starting) 45%, transparent); background-color: color-mix(in oklab, var(--color-state-starting) 8%, transparent);"
+					role="status"
+					data-testid="idle-group-warning"
+				>
+					This server is in {groups.length === 1 ? 'the group' : 'the groups'}
+					{#each groups as name, i (name)}{#if i > 0}{', '}{/if}<a href={`/groups#group-row-${name}`} class="font-mono underline decoration-dotted underline-offset-2">{name}</a>{/each}.
+					While idle it drops out of {groups.length === 1 ? 'that group' : 'those groups'}: group
+					traffic doesn't wake it, only a request to its own endpoint does. Enter
+					<code class="font-mono">0</code> to keep it in {groups.length === 1 ? 'the group' : 'its groups'}.
+				</p>
+			{/if}
 		</div>
 
 		{#if !isBuiltin}
