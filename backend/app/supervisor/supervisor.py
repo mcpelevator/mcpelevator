@@ -57,6 +57,9 @@ _TEARDOWN_RETRY_MAX_S = 60.0
 _SESSION_ABANDON_S = 3600
 
 
+_NOT_PROBED = "not probed"
+
+
 def _drop_abandoned(sessions: dict[str, datetime]) -> None:
     """Forget the sessions no response has carried for ``_SESSION_ABANDON_S``."""
     cutoff = utcnow() - timedelta(seconds=_SESSION_ABANDON_S)
@@ -132,7 +135,7 @@ class Supervisor:
         # and why parking can't run here (None once boot_reset's probe passed).
         self._parked: dict[str, park.Parked] = {}
         self._last_wake: dict[str, datetime] = {}
-        self.park_unavailable: Optional[str] = "not probed"
+        self.park_unavailable: Optional[str] = _NOT_PROBED
         # Units whose ``stop()`` RAISED and were put back (see ``_stop``). The unit is
         # registered but its process may still be alive, and its state ("stopping")
         # matches none of the re-derive branches in the sweep — so the id is quarantined
@@ -342,9 +345,9 @@ class Supervisor:
         logger.info("server %s: woke from park in %.2fs", slug, time.monotonic() - started)
         return True
 
-    def _prepare_parking(self) -> None:
-        """Boot: delete dumps a previous process left (parked state can't outlive its
-        tracer, which died with it), then check that parking works on this host."""
+    def _sweep_parked(self) -> None:
+        """Boot: delete dumps a previous process left. Parked state can't outlive its
+        tracer, which died with it."""
         directory = parked_dir()
         try:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -353,12 +356,16 @@ class Supervisor:
                 stale.unlink()
         except OSError as exc:
             self.park_unavailable = f"{directory} is unusable: {exc}"
-        else:
-            # Children may run as another user (MCPE_CHILD_UID): probe one the same way.
-            argv, env = child_user.wrap(
-                [sys.executable, "-c", park.PROBE_SCRIPT], {"PATH": os.environ.get("PATH", "")}
-            )
-            self.park_unavailable = park.probe(directory, argv, env)
+            logger.warning("idle mode park is unavailable (%s)", self.park_unavailable)
+
+    def _probe_parking(self) -> None:
+        """Check, once, that parking works on this host. Runs when a server first
+        would park, so an instance that never parks never traces a probe child."""
+        # Children may run as another user (MCPE_CHILD_UID): probe one the same way.
+        argv, env = child_user.wrap(
+            [sys.executable, "-c", park.PROBE_SCRIPT], {"PATH": os.environ.get("PATH", "")}
+        )
+        self.park_unavailable = park.probe(parked_dir(), argv, env)
         if self.park_unavailable is not None:
             logger.warning(
                 "idle mode park is unavailable here (%s); servers set to park stop instead",
@@ -783,6 +790,10 @@ class Supervisor:
             ):
                 last = self._last_activity.get(server_id)
                 if last is not None and (now - last).total_seconds() >= timeout:
+                    if (server.idle_mode or default_idle_mode) == "park" and (
+                        self.park_unavailable == _NOT_PROBED
+                    ):
+                        await asyncio.to_thread(self._probe_parking)
                     if self._parkable(server, unit, default_idle_mode) and await self._park(
                         server_id, server.slug, unit, timeout
                     ):
@@ -906,7 +917,7 @@ class Supervisor:
             # each other's containers. Runs regardless of the docker_runner setting, so a
             # container left running when the runner was turned off is still cleaned up.
             docker_ids = {s.id for s in repo.list_servers(session) if s.runner == "docker"}
-        await asyncio.to_thread(self._prepare_parking)
+        await asyncio.to_thread(self._sweep_parked)
         if docker_ids:
             await self._reap_docker_orphans(docker_ids)
 

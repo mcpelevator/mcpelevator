@@ -285,3 +285,36 @@ def test_guard_pages_and_unreadable_regions_stay_out_of_the_dump(tmp_path):
     finally:
         proc.kill()
         proc.wait(timeout=10)
+
+
+def test_pages_holding_a_threads_rseq_area_stay_out_of_the_dump_and_drop(child, tmp_path):
+    # The kernel writes each thread's rseq area (its CPU and concurrency ids) on every
+    # return to user space, which the injected madvise causes. Written back from the
+    # dump, the area would hold ids the kernel no longer agrees with, and newer kernels
+    # kill the thread for that: those pages stay resident, untouched by park and wake.
+    pid = child.proc.pid
+    areas = park._TRACER.submit(lambda: _rseq_areas(pid)).result()
+    assert areas, "glibc registers an rseq area for every thread"
+    parked = park.park([pid], str(tmp_path / "rseq.mem"))
+    try:
+        for start, end, _, _ in parked.regions[pid]:
+            for addr, size in areas:
+                assert end <= addr // park.PAGE * park.PAGE or start >= addr + size
+    finally:
+        assert park.wake(parked)
+    assert child.ask()[0]
+
+
+def _rseq_areas(pid: int) -> list[tuple[int, int]]:
+    out = []
+    for tid in map(int, os.listdir(f"/proc/{pid}/task")):
+        park._ptrace(park.PTRACE_SEIZE, tid)
+        park._ptrace(park.PTRACE_INTERRUPT, tid)
+        park._waitpid(tid, time.monotonic() + 5)
+        try:
+            area = park._rseq_area(tid)
+        finally:
+            park._ptrace(park.PTRACE_DETACH, tid)
+        if area:
+            out.append(area)
+    return out

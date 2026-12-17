@@ -53,6 +53,7 @@ PTRACE_DETACH = 17
 PTRACE_SEIZE = 0x4206
 PTRACE_INTERRUPT = 0x4207
 PTRACE_O_EXITKILL = 1 << 20
+PTRACE_GET_RSEQ_CONFIGURATION = 0x420F
 _WALL = 0x40000000
 _SYS_MADVISE = 28
 _SYS_TGKILL = 234
@@ -187,6 +188,29 @@ def _regions(pid: int) -> list[tuple[int, int, bool, str]]:
     return out
 
 
+class _RseqConfig(ctypes.Structure):
+    _fields_ = [
+        ("rseq_abi_pointer", ctypes.c_uint64),
+        ("rseq_abi_size", ctypes.c_uint32),
+        ("signature", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+    ]
+
+
+def _rseq_area(tid: int) -> Optional[tuple[int, int]]:
+    """``(address, size)`` of a stopped thread's registered rseq area, or None when it
+    has none (or the kernel predates the query, and with it the ids that matter)."""
+    config = _RseqConfig()
+    ctypes.set_errno(0)
+    got = _libc.ptrace(
+        PTRACE_GET_RSEQ_CONFIGURATION, tid, ctypes.sizeof(config), ctypes.addressof(config)
+    )
+    if got <= 0 or not config.rseq_abi_pointer or not config.rseq_abi_size:
+        return None
+    return config.rseq_abi_pointer, config.rseq_abi_size
+
+
 # --- park ------------------------------------------------------------------- #
 
 
@@ -241,7 +265,10 @@ def _freeze(roots: Sequence[int], parked: Parked) -> None:
 
 def _dump(parked: Parked, out) -> None:
     for pid in sorted(set(parked.threads.values())):
-        regions = parked.regions[pid] = _regions(pid)
+        # One list decides both what is saved and what is dropped.
+        regions = parked.regions[pid] = _without(
+            _regions(pid), _kernel_owned(t for t, p in parked.threads.items() if p == pid)
+        )
         segments = parked.segments[pid] = []
         with open(f"/proc/{pid}/pagemap", "rb", buffering=0) as pagemap, open(
             f"/proc/{pid}/mem", "rb", buffering=0
@@ -256,6 +283,34 @@ def _dump(parked: Parked, out) -> None:
                     # An eligible page we can't read: abort, naming the region.
                     raise ParkError(f"cannot read process {pid} region [{line}]: {exc}") from exc
     out.flush()
+
+
+def _kernel_owned(tids) -> set[int]:
+    """Pages holding a thread's rseq area. The kernel writes the thread's ids there on
+    every return to user space, including the injected madvise's, so a copy written back
+    on wake would hold ids the kernel no longer agrees with (newer kernels kill the
+    thread for it). These pages stay resident, out of the dump and the drop."""
+    pages = set()
+    for tid in tids:
+        area = _rseq_area(tid)
+        if area is not None:
+            addr, size = area
+            pages.update(range(addr // PAGE * PAGE, addr + size, PAGE))
+    return pages
+
+
+def _without(regions, pages: set[int]):
+    """``regions`` with ``pages`` cut out, each piece keeping its region's details."""
+    out = []
+    for start, end, anonymous, line in regions:
+        cuts = sorted(page for page in pages if start <= page < end)
+        for page in cuts:
+            if start < page:
+                out.append((start, page, anonymous, line))
+            start = page + PAGE
+        if start < end:
+            out.append((start, end, anonymous, line))
+    return out
 
 
 def _pages(pagemap: int, mem: int, start: int, end: int, anonymous: bool):

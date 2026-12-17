@@ -10,21 +10,27 @@ inherits) with a runtime setting as the default, `stop` unless changed. Like
 
 `app.supervisor.park` does it with ptrace on the control plane's own descendants, which
 needs no capability, no swap and no host change. When the idle sweep finds a Server
-whose window has passed, the effective mode is `park`, and the boot probe passed, it
+whose window has passed, the effective mode is `park`, and the probe passed, it
 parks the whole tree under the bridge, bridge included, so remote, openapi and graphql
 Servers benefit too.
 
 1. `PTRACE_SEIZE` with `PTRACE_O_EXITKILL`, then `PTRACE_INTERRUPT`, on every thread
    of every process in the tree (the same tree `resources` measures). It repeats until
    a pass finds no new thread.
-2. For each private mapping, `/proc/<pid>/pagemap` says which pages are present or
-   swapped and not file pages. Those are read from `/proc/<pid>/mem` and appended to
+2. One list of ranges decides both what is saved and what is dropped: the private
+   mappings the process can read itself, minus kernel mappings, I/O and PFN maps, and
+   the pages holding any thread's rseq area. The kernel writes a thread's CPU and
+   concurrency ids there on every return to user space, the injected call's included,
+   so a copy written back on wake would disagree with the kernel, and newer kernels
+   kill the thread for that. For each range, `/proc/<pid>/pagemap` says which pages
+   are present or swapped and not file pages (guard pages from `MADV_GUARD_INSTALL`
+   read as swapped and are skipped: they hold nothing and survive the drop). Those are read from `/proc/<pid>/mem` and appended to
    `<data_dir>/parked/<id>.mem` (0600, in a 0700 directory). All-zero pages of
    anonymous mappings are skipped. In file-backed private mappings they're kept,
    because dropping one brings back the file's bytes.
 3. One stopped thread per process is pointed at a `syscall` instruction in that
    process's own vDSO with `madvise(start, len, MADV_DONTNEED)` for each of those
-   mappings and single-stepped through it. Its registers are saved first and put back
+   ranges and single-stepped through it. Its registers are saved first and put back
    after. `orig_rax` is set to -1 for the injected call so the kernel won't treat it as
    an interrupted syscall to restart.
 4. The tree stays stopped. The unit stays registered (its port and PID are still real)
@@ -45,9 +51,13 @@ thread-based asyncio child watcher, so the probe also requires the pidfd watcher
 
 ## Failing closed
 
-- The boot probe (x86-64, Yama `ptrace_scope` below 2, the pidfd watcher, and a real
-  park and wake of a throwaway child, run as the child user under `MCPE_CHILD_UID`)
-  fails: every Server set to park stops instead, and the reason is logged once.
+- The probe fails: every Server set to park stops instead, and the reason is logged
+  once. It runs the first time a Server would park (never at boot, so an instance that
+  doesn't park never traces anything) and checks x86-64, Yama `ptrace_scope` below 2
+  and the pidfd watcher, then parks and wakes a throwaway child three times (run as the
+  child user under `MCPE_CHILD_UID`). The child holds known bytes and a thread, and it
+  must answer with the same digest after every wake, so a host where a park kills or
+  corrupts a process never parks.
 - A docker Server always stops. Its memory lives in a container under the Docker
   daemon, not under the bridge.
 - A park fails at any step: the engine writes back whatever it dropped, restores

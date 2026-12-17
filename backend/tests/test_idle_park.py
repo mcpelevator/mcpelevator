@@ -284,7 +284,32 @@ async def test_boot_sweeps_stale_dumps():
     s = Supervisor()
     await s.boot_reset()
     assert not stale.exists()
-    assert s.park_unavailable is None  # this host can park
+
+
+async def test_boot_never_probes(monkeypatch):
+    # A host where nothing parks shouldn't spawn and trace a probe child on every boot
+    # (nor log about it).
+    calls = []
+    monkeypatch.setattr(park, "probe", lambda *a, **k: calls.append(a))
+    await Supervisor().boot_reset()
+    assert calls == []
+
+
+async def test_the_first_park_probes_once(sup, idle_server, monkeypatch):
+    calls = []
+    real = park.probe
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(park, "probe", spy)
+    sup.park_unavailable = "not probed"
+    await sup.reconcile_once()
+    assert len(calls) == 1 and sup.park_unavailable is None
+    assert idle_server.id in sup._parked
+    await sup.reconcile_once()
+    assert len(calls) == 1
 
 
 def test_the_probe_parks_a_child_running_as_the_child_user(monkeypatch):
@@ -302,7 +327,7 @@ def test_the_probe_parks_a_child_running_as_the_child_user(monkeypatch):
 
     monkeypatch.setattr(park, "probe", spy)
     s = Supervisor()
-    s._prepare_parking()
+    s._probe_parking()
     assert argvs[0][0] == child_user.SETPRIV and "--reuid=65534" in argvs[0]
     # Only root can drop to another user (MCPE_CHILD_UID needs root in production
     # too); elsewhere the probe's child can't start and parking stays off.
