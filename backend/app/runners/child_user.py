@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from app.config import get_settings
-from app.runners.cache import cache_root
+from app.runners.cache import cache_root, state_root
 from app.runners.repo import REPOS_DIRNAME
 
 SETPRIV = "/usr/bin/setpriv"
@@ -112,11 +112,12 @@ def own(path: Path) -> None:
 
 
 def child_roots(data_dir: Path) -> set[Path]:
-    """The directories the children write to: per-server caches, checkouts, their home, the
-    account vault, plugin workspaces, and the shared npm/uv caches."""
+    """The directories the children write to: per-server caches and state folders,
+    checkouts, their home, the account vault, plugin workspaces, and the shared npm/uv
+    caches."""
     data = data_dir.resolve()
     roots = {
-        cache_root(data), data / REPOS_DIRNAME, data / HOME_DIRNAME, data / VAULT_DIRNAME,
+        cache_root(data), state_root(data), data / REPOS_DIRNAME, data / HOME_DIRNAME, data / VAULT_DIRNAME,
         data / WORKSPACES_DIRNAME,
     }
     roots |= {Path(os.environ[k]).resolve() for k in _SHARED_CACHE_ENV if os.environ.get(k)}

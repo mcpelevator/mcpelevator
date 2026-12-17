@@ -51,6 +51,19 @@ _PS_FORMAT = '{{.ID}} {{.Label "' + LABEL_KEY + '"}}'
 _TEARDOWN_RETRY_MIN_S = 1.0
 _TEARDOWN_RETRY_MAX_S = 60.0
 
+# ponytail: a session no response has carried for an hour stops holding idle off, since
+# clients often never send DELETE. A client that really waits longer than this between
+# calls loses its session to the next idle stop; raise it if that turns out to be common.
+_SESSION_ABANDON_S = 3600
+
+
+def _drop_abandoned(sessions: dict[str, datetime]) -> None:
+    """Forget the sessions no response has carried for ``_SESSION_ABANDON_S``."""
+    cutoff = utcnow() - timedelta(seconds=_SESSION_ABANDON_S)
+    for session_id, seen in list(sessions.items()):
+        if seen < cutoff:
+            del sessions[session_id]
+
 
 def parked_dir() -> Path:
     """Where parked servers' memory dumps live. They hold whatever the server had in RAM,
@@ -110,6 +123,10 @@ class Supervisor:
         self._last_activity: dict[str, datetime] = {}
         self._idle: set[str] = set()
         self._in_flight: dict[str, int] = {}
+        # Handshake-era MCP sessions open on /s per server (session id -> when a response
+        # last carried it). A session sits between requests with no stream open, and it
+        # lives in the bridge, so the idle sweep must not stop the bridge under it.
+        self._sessions: dict[str, dict[str, datetime]] = {}
         # Idle mode "park" (issue #554): the parked trees (each id is also in ``_idle``
         # and keeps its unit, reading "idle"), when each server last woke from a park,
         # and why parking can't run here (None once boot_reset's probe passed).
@@ -220,6 +237,28 @@ class Supervisor:
         else:
             self._in_flight.pop(server_id, None)
         self.mark_activity(server_id)
+
+    def session_opened(self, server_id: str, session_id: str) -> None:
+        """A proxied response carried ``mcp-session-id``: that session is open (or still
+        in use) on this server's bridge. Drops the server's abandoned ones first, so the
+        map only ever holds sessions seen within ``_SESSION_ABANDON_S`` even on a server
+        the idle sweep never asks about."""
+        sessions = self._sessions.setdefault(server_id, {})
+        _drop_abandoned(sessions)
+        sessions[session_id] = utcnow()
+
+    def session_closed(self, server_id: str, session_id: str) -> None:
+        """The client ended the session with a DELETE."""
+        self._sessions.get(server_id, {}).pop(session_id, None)
+
+    def has_open_session(self, server_id: str) -> bool:
+        """Whether a client still holds a session on this server's bridge. One that no
+        response has carried for ``_SESSION_ABANDON_S`` is dropped as abandoned."""
+        sessions = self._sessions.get(server_id)
+        if not sessions:
+            return False
+        _drop_abandoned(sessions)
+        return bool(sessions)
 
     def is_idle(self, server_id: str) -> bool:
         return server_id in self._idle
@@ -357,6 +396,8 @@ class Supervisor:
             raise
 
     async def _stop(self, server_id: str) -> None:
+        # Its clients' sessions die with the bridge, whatever stops it.
+        self._sessions.pop(server_id, None)
         unit = self.units.pop(server_id, None)
         parked = self._parked.pop(server_id, None)
         if parked is not None:
@@ -688,9 +729,10 @@ class Supervisor:
                 self._idle.discard(server_id)
 
             # Idle sweep: a RUNNING unit whose idle window (per-server override, else
-            # the global default; 0 = never) has passed with no proxy traffic AND no
-            # request/stream still in flight is quiesced — bridge stopped, state
-            # "idle", tools kept for the UI. The proxy wakes it on the next /s request.
+            # the global default; 0 = never) has passed with no proxy traffic, no
+            # request/stream still in flight AND no MCP session open is quiesced: bridge
+            # stopped, state "idle", tools kept for the UI. The proxy wakes it on the next
+            # /s request.
             timeout = (
                 server.idle_timeout_s if server.idle_timeout_s is not None else default_idle
             )
@@ -737,6 +779,7 @@ class Supervisor:
                     or (unit.state == "unhealthy" and getattr(unit, "health_failing", False))
                 )
                 and self._in_flight.get(server_id, 0) == 0
+                and not self.has_open_session(server_id)
             ):
                 last = self._last_activity.get(server_id)
                 if last is not None and (now - last).total_seconds() >= timeout:

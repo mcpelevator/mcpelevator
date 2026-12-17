@@ -32,7 +32,10 @@ One FastAPI process serves three surfaces in a single port (`backend/app/main.py
   The supervisor also owns **idle quiescence**: an enabled server
   with no proxy traffic inside its idle window (per-server `idle_timeout_s`, else the
   `idle_timeout_s` runtime setting; 0 = off) is stopped into an `idle` state, and the proxy wakes
-  it on the next `/s` request, holding the request until readiness (ADR-0002). With
+  it on the next `/s` request, holding the request until readiness (ADR-0002). A request
+  counts as in flight from before its wake, and an open handshake-era session on `/s` (a
+  response carried `mcp-session-id`, no `DELETE` yet, used within `_SESSION_ABANDON_S`)
+  holds idle off too (`Supervisor.has_open_session`); any unit stop clears its sessions. With
   `idle_mode` `park` (per server, else the runtime setting; outside `config_hash`) the sweep
   instead parks the whole unit tree (`supervisor/park.py`, ADR-0006): ptrace freezes it on one
   tracer thread, private memory goes to a 0600 `<data_dir>/parked/<id>.mem`, an injected
@@ -120,7 +123,10 @@ One FastAPI process serves three surfaces in a single port (`backend/app/main.py
   (`MCPE_BRIDGE_CACHE_DIR`), not the size-capped spec; not in `config_hash`.
   `POST /api/servers/{id}/cache/clear` deletes it inside `Supervisor.restart`'s
   `while_stopped` hook (or `stop`'s, when disabled), so nothing writes into it meanwhile;
-  delete removes it too.
+  delete removes it too. The same servers get a state folder, `<data_dir>/state/<id>`, as
+  `XDG_DATA_HOME` and `XDG_STATE_HOME`, plumbed the same way (`MCPE_BRIDGE_STATE_DIR`):
+  it survives idle, restart and a cache clear, only delete removes it, and it's never
+  exported. Both locations are in the checkout build stamp.
 - **Upstream OAuth** (`auth/oauth_store.py`, `auth/oauth_flow.py`): a `remote` server can
   authenticate to its upstream via OAuth instead of static `env` headers. The interactive
   authorization-code grant (DCR + PKCE) runs in the control plane (`/api/servers/{id}/oauth/authorize`

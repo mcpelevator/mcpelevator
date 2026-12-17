@@ -88,7 +88,9 @@ Typical flows:
   aliases, extra unlisted names that still call the tool, e.g. its old name).
 - Clear a local server's cache (its XDG_CACHE_HOME and Playwright browsers,
   under <data_dir>/cache/<id>), e.g. a model download cached corrupt:
-  clear_server_cache, then wait_for_server (an enabled server restarts).
+  clear_server_cache, then wait_for_server (an enabled server restarts). Its
+  state folder (XDG_DATA_HOME and XDG_STATE_HOME, under <data_dir>/state/<id>)
+  is kept; it outlives idle stops and restarts, and goes only with the server.
 - Check that a server really works, not just that it lists tools: set
   health_check_tool (+ health_check_arguments) to a cheap tool call, or, for
   npx/uvx/command, health_check_command to a shell command (exit 0 = healthy).
@@ -96,6 +98,11 @@ Typical flows:
   get_server_logs), and every health_check_interval_s seconds if set, where a
   failure marks the server "unhealthy" until a check passes. Editing it never
   restarts the server.
+- Warm a server up after an idle stop: its startup health check also runs when
+  a request wakes it, before that request goes through, so point
+  health_check_tool or health_check_command at whatever loads what the server
+  needs (a project, an index). An open MCP session on /s keeps it from idling
+  until the client ends it (or an hour unused).
 - Keep secrets write-only: list the env keys (or headers) in secret_env on
   create_server or update_server. Their values are encrypted and read "<hidden>"
   from then on; send "<hidden>" back to keep one, whatever else the call changes.

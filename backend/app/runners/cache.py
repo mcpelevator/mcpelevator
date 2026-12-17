@@ -10,7 +10,12 @@ by both variables in its setup/checkout shells and its launched child; the serve
 an operator clear a single server's cache (a download cached corrupt, say) without touching
 any other server's.
 
-Not part of ``config_hash``: the directory is derived from the id, so it is constant for a
+The same servers also get a state folder, ``<data_dir>/state/<server id>``, pointed to by
+``XDG_DATA_HOME`` and ``XDG_STATE_HOME``: the place for what a server means to keep (a
+project index, a login, a local database). It survives idle stops, restarts and a cache
+clear, and goes only when the server is deleted. It is never exported.
+
+Not part of ``config_hash``: the directories are derived from the id, so it is constant for a
 server's lifetime and adding it changed no existing hash. Docker-runner children have their
 own filesystem and a minimal env; remote/openapi/built-in servers launch no child.
 """
@@ -22,13 +27,15 @@ import shutil
 from pathlib import Path
 
 CACHE_DIRNAME = "cache"
+STATE_DIRNAME = "state"
 # The runners whose child is a local process inheriting the bridge's environment.
 RUNNERS = ("npx", "uvx", "command")
-# Hands the directory from the unit to the bridge, which sets the child's env from it
+# Hand each directory from the unit to the bridge, which sets the child's env from it
 # (``bridge.host._child_env``). Bridge-process env, not a spec field: the spec travels in
 # one size-capped env var and a new always-present key would grow every persisted one.
 # ``MCPE_``-prefixed, so the child never inherits it.
 BRIDGE_ENV_KEY = "MCPE_BRIDGE_CACHE_DIR"
+STATE_BRIDGE_ENV_KEY = "MCPE_BRIDGE_STATE_DIR"
 
 
 def has_cache(runner: str) -> bool:
@@ -39,9 +46,22 @@ def cache_root(data_dir: Path) -> Path:
     return data_dir.resolve() / CACHE_DIRNAME
 
 
+def state_root(data_dir: Path) -> Path:
+    return data_dir.resolve() / STATE_DIRNAME
+
+
 def cache_dir(data_dir: Path, server_id: str) -> Path:
     """``<data_dir>/cache/<server_id>``; ``ValueError`` unless the id is one plain path
     component (it is a generated hex id, but it lands in a path that gets deleted)."""
+    return cache_root(data_dir) / _component(server_id)
+
+
+def state_dir(data_dir: Path, server_id: str) -> Path:
+    """``<data_dir>/state/<server_id>``, with :func:`cache_dir`'s check on the id."""
+    return state_root(data_dir) / _component(server_id)
+
+
+def _component(server_id: str) -> str:
     if (
         not server_id
         or server_id in (".", "..")
@@ -50,7 +70,7 @@ def cache_dir(data_dir: Path, server_id: str) -> Path:
         or "\0" in server_id
     ):
         raise ValueError(f"not a server id: {server_id!r}")
-    return cache_root(data_dir) / server_id
+    return server_id
 
 
 def cache_env(directory: str | os.PathLike) -> dict[str, str]:
@@ -60,6 +80,12 @@ def cache_env(directory: str | os.PathLike) -> dict[str, str]:
         "XDG_CACHE_HOME": directory,
         "PLAYWRIGHT_BROWSERS_PATH": os.path.join(directory, "ms-playwright"),
     }
+
+
+def state_env(directory: str | os.PathLike) -> dict[str, str]:
+    """The child env that points a server's kept data at ``directory``."""
+    directory = str(directory)
+    return {"XDG_DATA_HOME": directory, "XDG_STATE_HOME": directory}
 
 
 def _size(path: Path) -> int:
@@ -81,8 +107,10 @@ def clear_cache(data_dir: Path, server_id: str) -> int:
     the resolved root and checked to sit right under it, and a symlink in its place (a
     server's child can write there) is unlinked, never followed. Raises ``OSError`` when the
     directory can't be removed."""
-    root = cache_root(data_dir)
-    target = cache_dir(data_dir, server_id)
+    return _remove(cache_root(data_dir), cache_dir(data_dir, server_id))
+
+
+def _remove(root: Path, target: Path) -> int:
     if target.parent != root:
         raise ValueError(f"cache path escapes {root}: {target}")
     if target.is_symlink() or (target.exists() and not target.is_dir()):
@@ -100,5 +128,13 @@ def remove_cache(data_dir: Path, server_id: str) -> None:
     is only wasted disk, never a reason to fail the delete."""
     try:
         clear_cache(data_dir, server_id)
+    except (OSError, ValueError):
+        pass
+
+
+def remove_state(data_dir: Path, server_id: str) -> None:
+    """:func:`remove_cache` for the state folder, which only a server delete removes."""
+    try:
+        _remove(state_root(data_dir), state_dir(data_dir, server_id))
     except (OSError, ValueError):
         pass

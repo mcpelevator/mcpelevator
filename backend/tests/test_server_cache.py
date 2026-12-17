@@ -127,13 +127,32 @@ def test_child_env_points_caches_at_the_bridge_cache_dir(monkeypatch, tmp_path):
     assert child["PLAYWRIGHT_BROWSERS_PATH"] == "0"
 
 
+def test_child_env_points_data_and_state_at_the_bridge_state_dir(monkeypatch, tmp_path):
+    state = tmp_path / "state" / "srv"
+    monkeypatch.setenv(server_cache.STATE_BRIDGE_ENV_KEY, str(state))
+    monkeypatch.setenv("XDG_DATA_HOME", "/root/.local/share")
+    child = _child_env({"env": {}})
+    assert child["XDG_DATA_HOME"] == str(state)
+    assert child["XDG_STATE_HOME"] == str(state)
+    assert server_cache.STATE_BRIDGE_ENV_KEY not in child
+
+    # The server's own env wins, key by key.
+    child = _child_env({"env": {"XDG_STATE_HOME": "/srv/mine"}})
+    assert child["XDG_STATE_HOME"] == "/srv/mine"
+    assert child["XDG_DATA_HOME"] == str(state)
+
+
 def test_docker_child_gets_no_cache_env(monkeypatch, tmp_path):
     monkeypatch.setenv(server_cache.BRIDGE_ENV_KEY, str(tmp_path))
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.setenv(server_cache.STATE_BRIDGE_ENV_KEY, str(tmp_path))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     child = _child_env({"minimal_env": True, "env": {"A": "1"}})
     assert "XDG_CACHE_HOME" not in child
     assert "PLAYWRIGHT_BROWSERS_PATH" not in child
+    assert "XDG_DATA_HOME" not in child and "XDG_STATE_HOME" not in child
 
 
 def _local(tmp_path: Path, **overrides) -> Server:
@@ -153,17 +172,26 @@ def test_unit_hands_the_cache_to_the_bridge_and_setup_only_for_local_runners(
     monkeypatch.setattr(unit_module, "get_settings", lambda: _settings(tmp_path))
     # An inherited hand-off (the control plane's own env) never reaches a unit without one.
     monkeypatch.setenv(server_cache.BRIDGE_ENV_KEY, "/stale")
+    monkeypatch.setenv(server_cache.STATE_BRIDGE_ENV_KEY, "/stale")
     expected = tmp_path.resolve() / "cache" / "cache-unit"
+    state = tmp_path.resolve() / "state" / "cache-unit"
 
-    unit = ServerUnit(_local(tmp_path, env={"PLAYWRIGHT_BROWSERS_PATH": "/opt/pw"}))
+    unit = ServerUnit(_local(
+        tmp_path, env={"PLAYWRIGHT_BROWSERS_PATH": "/opt/pw", "XDG_DATA_HOME": "/opt/data"}
+    ))
     unit.port = 12345
     payload = unit._bridge_payload()
-    assert unit._bridge_env(payload)[server_cache.BRIDGE_ENV_KEY] == str(expected)
+    bridge_env = unit._bridge_env(payload)
+    assert bridge_env[server_cache.BRIDGE_ENV_KEY] == str(expected)
+    assert bridge_env[server_cache.STATE_BRIDGE_ENV_KEY] == str(state)
     # Not a spec field: the size-capped spec (and so every persisted one) is unchanged.
     assert str(expected) not in json.dumps(payload)
+    assert str(state) not in json.dumps(payload)
     setup = unit._effective_child_env()
     assert setup["XDG_CACHE_HOME"] == str(expected)
     assert setup["PLAYWRIGHT_BROWSERS_PATH"] == "/opt/pw"  # the server's own env wins
+    assert setup["XDG_STATE_HOME"] == str(state)
+    assert setup["XDG_DATA_HOME"] == "/opt/data"
 
     for runner, extra in (
         ("docker", {"command": "ghcr.io/x/y:1", "args": []}),
@@ -171,8 +199,9 @@ def test_unit_hands_the_cache_to_the_bridge_and_setup_only_for_local_runners(
     ):
         other = ServerUnit(_local(tmp_path, runner=runner, **extra))
         other.port = 12345
-        assert other.cache_dir is None
+        assert other.cache_dir is None and other.state_dir is None
         assert server_cache.BRIDGE_ENV_KEY not in other._bridge_env(other._bridge_payload())
+        assert server_cache.STATE_BRIDGE_ENV_KEY not in other._bridge_env(other._bridge_payload())
 
 
 def test_cache_dir_leaves_config_hash_alone():
@@ -195,6 +224,7 @@ async def test_setup_script_and_launched_server_share_the_cache(tmp_path, monkey
     # The launch records what the child saw, then becomes the ordinary stdio fixture.
     launch = (
         'printf %s "$PLAYWRIGHT_BROWSERS_PATH" > "$XDG_CACHE_HOME/from-child"; '
+        'printf %s "$XDG_DATA_HOME" > "$XDG_STATE_HOME/from-child"; '
         f'exec {sys.executable} {FIXTURE}'
     )
     server = _local(
@@ -215,6 +245,8 @@ async def test_setup_script_and_launched_server_share_the_cache(tmp_path, monkey
         assert unit.state == "running", "\n".join(unit.logs.snapshot())
         assert (expected / "from-setup").read_text() == "x"
         assert (expected / "from-child").read_text() == str(expected / "ms-playwright")
+        state = tmp_path.resolve() / "state" / "cache-unit"
+        assert (state / "from-child").read_text() == str(state)
     finally:
         await unit.stop()
 
@@ -256,6 +288,10 @@ def _create(client, headers=LOOPBACK, **fields) -> str:
 
 def _cache(server_id: str) -> Path:
     return server_cache.cache_dir(get_settings().data_dir, server_id)
+
+
+def _state(server_id: str) -> Path:
+    return server_cache.state_dir(get_settings().data_dir, server_id)
 
 
 def test_clear_restarts_an_enabled_server_after_deleting_while_stopped(client, monkeypatch):
@@ -310,11 +346,16 @@ def test_clear_on_a_disabled_server_only_deletes(client):
     directory = _cache(server_id)
     directory.mkdir(parents=True)
     _fill(directory)
+    # The state folder is what a server keeps on purpose: clearing the cache leaves it.
+    state = _state(server_id)
+    state.mkdir(parents=True)
+    (state / "index.db").write_text("kept")
     r = client.post(f"/api/servers/{server_id}/cache/clear", headers=LOOPBACK)
     assert r.status_code == 200, r.text
     assert r.json()["restarted"] is False
     assert r.json()["freed_bytes"] >= 1500
     assert not directory.exists()
+    assert (state / "index.db").read_text() == "kept"
     assert client.app.state.supervisor.activation_requested_at(server_id) is None
 
     # Nothing cached yet is a clean no-op.
@@ -412,13 +453,17 @@ def test_clear_on_a_disabled_server_rechecks_before_stopping(client, monkeypatch
         assert stopped == [] and directory.exists()
 
 
-def test_delete_removes_the_cache_directory(client):
+def test_delete_removes_the_cache_and_state_directories(client):
     server_id = _create(client)
     directory = _cache(server_id)
     directory.mkdir(parents=True)
     _fill(directory)
+    state = _state(server_id)
+    state.mkdir(parents=True)
+    (state / "index.db").write_text("gone")
     assert client.delete(f"/api/servers/{server_id}", headers=LOOPBACK).status_code == 204
     assert not directory.exists()
+    assert not state.exists()
 
 
 def test_control_mcp_clear_server_cache(client):

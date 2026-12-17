@@ -184,6 +184,18 @@ async def test_no_park_with_a_request_in_flight(sup, idle_server):
     assert sid not in sup._parked and sup.units[sid].state == "running"
 
 
+async def test_no_park_with_a_session_open(sup, idle_server):
+    # A handshake-era session lives in the bridge between requests: parking must
+    # wait for it exactly as stopping does (#553).
+    sid = idle_server.id
+    sup.session_opened(sid, "session-1")
+    await sup.reconcile_once()
+    assert sid not in sup._parked and sup.units[sid].state == "running"
+    sup.session_closed(sid, "session-1")
+    await sup.reconcile_once()
+    assert sid in sup._parked
+
+
 async def test_wake_from_park_resumes_the_same_process(sup, idle_server):
     sid = idle_server.id
     unit = sup.units[sid]
