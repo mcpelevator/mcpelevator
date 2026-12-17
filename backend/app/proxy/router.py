@@ -159,6 +159,9 @@ async def proxy(slug: str, path: str, request: Request) -> Response:
     # Only authenticated traffic counts as activity — an unauthorized probe must not
     # keep a server awake (enforce() above raises before we get here).
     sup.mark_activity(server.id)
+    # In flight from here, the wake included: a startup that outlasts the idle window
+    # must not be quiesced again before this request reaches it (more below).
+    sup.request_started(server.id)
 
     activation_ms = None
     endpoint = sup.endpoint(slug)
@@ -183,11 +186,16 @@ async def proxy(slug: str, path: str, request: Request) -> Response:
         )
     ):
         wake_started = time.monotonic()
-        endpoint = await _await_wake(
-            sup, server.id, slug, timeout=float(get_settings().start_timeout_s)
-        )
+        try:
+            endpoint = await _await_wake(
+                sup, server.id, slug, timeout=float(get_settings().start_timeout_s)
+            )
+        except BaseException:
+            sup.request_finished(server.id)
+            raise
         activation_ms = (time.monotonic() - wake_started) * 1000
     if endpoint is None:
+        sup.request_finished(server.id)
         if refusal_route:
             direct.refused(server, activation_ms, route=refusal_route)
         return Response(
@@ -209,13 +217,11 @@ async def proxy(slug: str, path: str, request: Request) -> Response:
         else server.rest_openapi
     )
 
-    # Count the request as in flight from the moment a bridge is selected until
-    # the response stream closes — covering the body read too, not just the
-    # dispatch: a slow upload or a long-held Streamable-HTTP/SSE stream can each
+    # The request stays in flight until the response stream closes, covering the
+    # body read too, not just the dispatch: a slow upload or a long-held Streamable-HTTP/SSE stream can each
     # outlast the idle window, and the sweep must not stop the bridge underneath
     # either. request_finished (in relay's finally, or the failure path here)
     # also restarts the idle clock, so the window is measured from stream close.
-    sup.request_started(server.id)
     try:
         query = request.url.query
         target = f"http://{host}:{port}/{path}" + (f"?{query}" if query else "")
