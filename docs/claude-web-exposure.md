@@ -6,9 +6,9 @@ other Claude surfaces. It then walks three concrete, secure paths end-to-end, wi
 real commands and dashboard steps, and helps you pick.
 
 > TL;DR
-> - Claude web/mobile connect to your server from **Anthropic's cloud**, so the
->   endpoint must be a **public HTTPS URL on port 443** — a loopback or LAN-only URL
->   is unreachable to it. The same applies to Desktop connectors added to your account.
+> - For the direct connection paths in this guide, Claude web/mobile and Desktop
+>   account connectors reach your server from **Anthropic's cloud** at a
+>   **public HTTPS URL on port 443**.
 > - Claude's remote custom connector can send a static bearer credential via its
 >   **API key** sign-in option. That option is documented by Anthropic; the full
 >   remote-connector flow with mcpelevator has not been verified here.
@@ -24,7 +24,7 @@ real commands and dashboard steps, and helps you pick.
 >   `oauth` resource server validates JWTs from your authorization server. The JWT
 >   audience is required so tokens minted for another app cannot be reused here.
 
-## The constraint, in one picture
+## Direct connections, in one picture
 
 ```text
 Claude Code / Desktop (local cfg) ── static bearer ──────────────► Path B
@@ -43,10 +43,15 @@ Account-level remote connector ───── API key (static bearer) ───
 
 Two facts drive everything below:
 
-1. **Claude reaches your server, not the other way around.** When you add a custom
-   connector, Anthropic's servers make an outbound connection to your URL over the
-   public internet from Anthropic's IP ranges. A loopback or LAN-only address is
-   invisible to them. You need a **public HTTPS URL with a valid certificate**.
+1. **For direct connections, Claude reaches your server.** Anthropic's servers
+   connect to your URL over the public internet. Use a **public HTTPS URL with a
+   valid certificate**; they cannot reach a loopback or LAN-only address directly.
+
+   Eligible Claude Enterprise organizations that enable [Claude Enterprise MCP
+   Tunnels](https://platform.claude.com/docs/en/agents-and-tools/mcp-tunnels/claude-enterprise/overview)
+   can instead reach private MCP servers through an outbound-only tunnel. That
+   tunnel does not replace server authentication. Compatibility with mcpelevator
+   has not been verified; the recipes below cover direct connections only.
 
 2. **Select the sign-in method that matches the endpoint.** A native
    mcpelevator bearer endpoint does not advertise an OAuth authorization server.
@@ -644,7 +649,7 @@ curl -i -H "Authorization: Bearer <OTHER_SERVER_TOKEN>" https://mcp.example.com/
 | Works in Claude **Desktop remote connector** (account UI) | ✅ (cloud-dialed like web; same self-hosted-app recipe) | Same cloud connector as web; verify end to end | ✅ (same OAuth connector as web) |
 | Auth mechanism | OAuth 2.1 + PKCE at the Access edge | mcpelevator `bearer` token | JWT validation at mcpelevator against the AS's JWKS |
 | Setup effort | Higher (tunnel + Access app + Managed OAuth) | Lower (tunnel only) | Medium if you already operate an AS |
-| Maturity today | Self-hosted-app recipe works today; the #478 failure did not reproduce in local testing (exact cause unconfirmed); the separate MCP *portal* path still has an open report (#410) | Stable, fully supported by mcpelevator v1 | Built in; interoperability depends on the AS's DCR or static-client support |
+| Maturity today | Self-hosted-app recipe works today; the #478 failure did not reproduce in local testing (exact cause unconfirmed); the separate MCP *portal* report was closed as not planned ([#410](https://github.com/anthropics/claude-ai-mcp/issues/410)); that disposition does not establish current compatibility | Stable, fully supported by mcpelevator v1 | Built in; interoperability depends on the AS's DCR or static-client support |
 
 ¹ ✅ here means **verified once in local testing**: against a self-hosted Access
 app with Managed OAuth, the claude.ai connector completed the OAuth login **and
