@@ -41,8 +41,9 @@ def _clean():
         session.commit()
 
 
-def _server(session: Session, name: str, **fields) -> Server:
-    return service.create_server(session, name=name, **{**REMOTE, **fields})
+def _server(session: Session, name: str, **fields) -> str:
+    """Create a server and return its id (the row detaches when the session closes)."""
+    return service.create_server(session, name=name, **{**REMOTE, **fields}).id
 
 
 def _groups(groups: dict, **changes) -> None:
@@ -57,20 +58,20 @@ def test_groups_of_resolves_named_and_wildcard_groups():
     with Session(get_engine()) as session:
         a = _server(session, "Member A")
         b = _server(session, "Member B")
-    _groups({"all": "*", "pair": [a.id, b.id], "solo": [b.id]})
+    _groups({"all": "*", "pair": [a, b], "solo": [b]})
     with Session(get_engine()) as session:
-        assert registry.groups_of(session, a.id) == ["all", "pair"]
-        assert registry.groups_of(session, b.id) == ["all", "pair", "solo"]
+        assert registry.groups_of(session, a) == ["all", "pair"]
+        assert registry.groups_of(session, b) == ["all", "pair", "solo"]
         assert registry.groups_of(session, "ghost") == []
 
 
 def test_groups_of_leaves_the_builtin_server_out_of_wildcards():
     with Session(get_engine()) as session:
-        builtin = service.get_builtin(session)
-        if builtin is None:
-            pytest.skip("no built-in control server in this database")
-        _groups({"all": "*", "admin": [builtin.id]})
-        assert registry.groups_of(session, builtin.id) == ["admin"]
+        service.ensure_builtin(session)
+        builtin = service.get_builtin(session).id
+    _groups({"all": "*", "admin": [builtin]})
+    with Session(get_engine()) as session:
+        assert registry.groups_of(session, builtin) == ["admin"]
 
 
 def test_warning_needs_both_an_idle_timeout_and_a_group():
@@ -79,21 +80,25 @@ def test_warning_needs_both_an_idle_timeout_and_a_group():
         pinned = _server(session, "Pinned", idle_timeout_s=0)
         timed = _server(session, "Timed", idle_timeout_s=60)
         inherits = _server(session, "Inherits")
-    _groups({"team": [pinned.id, timed.id, inherits.id]})
+    _groups({"team": [pinned, timed, inherits]})
     with Session(get_engine()) as session:
-        assert registry.idle_drop_warning(session, lone) is None  # in no group
-        assert registry.idle_drop_warning(session, pinned) is None  # never idles
-        assert registry.idle_drop_warning(session, inherits) is None  # global default is 0
-        warning = registry.idle_drop_warning(session, timed)
+        def warn(sid):
+            return registry.idle_drop_warning(session, repo.get_server(session, sid))
+
+        assert warn(lone) is None  # in no group
+        assert warn(pinned) is None  # never idles
+        assert warn(inherits) is None  # the global default is 0
+        warning = warn(timed)
         assert warning is not None
         assert "60s (its own idle timeout)" in warning
-        assert "/g/team/mcp" in warning and f"/s/{timed.slug}/mcp" in warning
+        slug = repo.get_server(session, timed).slug
+        assert "/g/team/mcp" in warning and f"/s/{slug}/mcp" in warning
 
         # The global default reaches members that inherit it.
         runtime_settings.write(session, {"idle_timeout_s": 120})
-        warning = registry.idle_drop_warning(session, inherits)
+        warning = warn(inherits)
         assert warning is not None and "120s (the global idle default)" in warning
-        assert registry.idle_drop_warning(session, pinned) is None
+        assert warn(pinned) is None
 
 
 # --- API ----------------------------------------------------------------------- #
@@ -144,31 +149,31 @@ def test_list_groups_reports_idle_and_idle_timeout_members():
         timed = _server(session, "Will Idle", enabled=True, idle_timeout_s=30)
         always = _server(session, "Always On", enabled=True, idle_timeout_s=0)
         off = _server(session, "Disabled", enabled=False, idle_timeout_s=30)
-    _groups({"team": [idle.id, timed.id, always.id, off.id]})
+    _groups({"team": [idle, timed, always, off]})
     with TestClient(app) as client:
         sup = client.app.state.supervisor
         sup.on_converged = None
-        sup._idle.add(idle.id)
+        sup._idle.add(idle)
         try:
             [group] = client.get("/api/groups", headers=LOOPBACK).json()
-            assert group["idle_members"] == [idle.id]
+            assert group["idle_members"] == [idle]
             # A disabled member is in no bundle whatever its timeout, so it isn't listed.
-            assert group["idle_timeout_members"] == [idle.id, timed.id]
+            assert group["idle_timeout_members"] == [idle, timed]
 
             # The global default counts for a member that inherits it.
             with Session(get_engine()) as session:
-                row = repo.get_server(session, always.id)
+                row = repo.get_server(session, always)
                 row.idle_timeout_s = None
                 repo.save_server(session, row)
                 runtime_settings.write(session, {"idle_timeout_s": 600})
             [group] = client.get("/api/groups", headers=LOOPBACK).json()
-            assert group["idle_timeout_members"] == [idle.id, timed.id, always.id]
+            assert group["idle_timeout_members"] == [idle, timed, always]
 
             # PUT answers with the same fields.
-            r = client.put("/api/groups/team", json={"members": [idle.id]}, headers=LOOPBACK)
-            assert r.json()["idle_members"] == [idle.id]
+            r = client.put("/api/groups/team", json={"members": [idle]}, headers=LOOPBACK)
+            assert r.json()["idle_members"] == [idle]
         finally:
-            sup._idle.discard(idle.id)
+            sup._idle.discard(idle)
 
 
 def test_members_get_no_group_names():

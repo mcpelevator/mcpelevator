@@ -235,7 +235,7 @@ it('restarts the enabled group members and reports the result', async () => {
 });
 
 it('names the members an idle timeout takes out of the group (issue #548)', async () => {
-	const rows = summaries.map((s) => (s.id === 's-docs' ? { ...s, state: 'idle' } : s));
+	const rows = summaries.map((s): ServerSummary => (s.id === 's-docs' ? { ...s, state: 'idle' } : s));
 	render('admin', undefined, () => Response.json([{
 		...group,
 		idle_members: ['s-docs'],

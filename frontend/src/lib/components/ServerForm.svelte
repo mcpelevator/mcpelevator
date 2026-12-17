@@ -2382,7 +2382,7 @@
 					data-testid="idle-group-warning"
 				>
 					This server is in {groups.length === 1 ? 'the group' : 'the groups'}
-					{#each groups as name, i (name)}{#if i > 0}, {/if}<a href={`/groups#group-row-${name}`} class="font-mono underline decoration-dotted underline-offset-2">{name}</a>{/each}.
+					{#each groups as name, i (name)}{#if i > 0}{', '}{/if}<a href={`/groups#group-row-${name}`} class="font-mono underline decoration-dotted underline-offset-2">{name}</a>{/each}.
 					While idle it drops out of {groups.length === 1 ? 'that group' : 'those groups'}: group
 					traffic doesn't wake it, only a request to its own endpoint does. Enter
 					<code class="font-mono">0</code> to keep it in {groups.length === 1 ? 'the group' : 'its groups'}.
