@@ -40,7 +40,7 @@ def _mark_running(client, server_id, headers):
     assert detail.status_code == 200, detail.text
     units = app.state.supervisor.units
     units[server_id] = SimpleNamespace(
-        state="running", host="127.0.0.1", port=49999, proc=None,
+        state="running", host="127.0.0.1", port=49999, proc=None, pid=None,
         config_hash=detail.json()["config_hash"], tools=[{"name": "compare"}],
     )
     return units

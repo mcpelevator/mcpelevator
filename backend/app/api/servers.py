@@ -77,6 +77,7 @@ from app.plugins.comparison_jobs import comparison_key
 from app.plugins.serving_policy import visible_tools
 from app.plugins import detached, publication
 from app.util import host_only
+from app.supervisor import resources
 from app.supervisor.unit import HealthCheck
 from app.registry import portable, service
 from app.registry import settings as runtime_settings
@@ -290,10 +291,32 @@ def _accepts_unauthenticated_requests(server: Server, provider: str, *, control_
     )
 
 
-def _summary(server: Server, sup, session: Session, base: str, live=None) -> ServerSummary:
+async def _process_table(sup) -> resources.ProcessTable | None:
+    """One read of /proc for a whole response (issue #551), off the event loop. Skipped
+    when no bridge is live, since there is nothing to measure."""
+    if not any(unit.pid is not None for unit in list(sup.units.values())):
+        return None
+    return await run_in_threadpool(resources.snapshot)
+
+
+def _usage(server: Server, sup, pid: int | None, procs) -> resources.Usage | None:
+    """The live bridge's memory and process count. Only a unit's own running bridge is
+    measured: a runtime row's pid can outlive its process and be reused by another."""
+    if procs is None or pid is None:
+        return None
+    unit = sup.unit(server.id)
+    if unit is None or unit.pid != pid:
+        return None
+    return procs.usage(pid)
+
+
+def _summary(
+    server: Server, sup, session: Session, base: str, live=None, *, procs=None
+) -> ServerSummary:
     state, last_error, pid, port, tools, startup_status = live or _live_state(
         server, sup, session
     )
+    usage = _usage(server, sup, pid, procs)
     auth = server.auth_provider
     if auth == "inherit":
         auth = runtime_settings.default_auth_provider(session)
@@ -325,6 +348,8 @@ def _summary(server: Server, sup, session: Session, base: str, live=None) -> Ser
         last_error=last_error,
         pid=pid,
         port=port,
+        rss_bytes=usage.rss_bytes if usage else None,
+        processes=usage.processes if usage else None,
         tools_count=len(tools or []),
         tool_names=[t["name"] for t in tools or []],
         startup_status=startup_status,
@@ -383,10 +408,11 @@ def _comparison_scope(server: Server, tool: dict, principal: Principal) -> str |
 
 
 def _detail(
-    server: Server, sup, session: Session, base: str, *, include_document: bool = False
+    server: Server, sup, session: Session, base: str, *, include_document: bool = False,
+    procs=None,
 ) -> ServerDetail:
     live = _live_state(server, sup, session)
-    summary = _summary(server, sup, session, base, live)
+    summary = _summary(server, sup, session, base, live, procs=procs)
     tools = live[4]
     execution = None
     if server.required_env is not None:
@@ -519,6 +545,11 @@ async def list_servers(
 ):
     sup = request.app.state.supervisor
     base = copy_base_url(request)
+    procs = await _process_table(sup)
+    # The read is awaited: re-read the caller's authority (a demotion or revocation may
+    # have landed meanwhile) and check visibility after it, with no await until the reply.
+    session.expire_all()
+    principal = _fresh(session, principal)
     servers = policy.visible_servers(principal, repo.list_servers(session))
 
     @cache
@@ -527,7 +558,7 @@ async def list_servers(
 
     return [
         ListedServer(
-            **_summary(server, sup, session, base).model_dump(),
+            **_summary(server, sup, session, base, procs=procs).model_dump(),
             can_start=_can_start(session, server, principal, load_approved),
         )
         for server in servers
@@ -652,13 +683,19 @@ async def get_server(
     principal: Principal = Depends(current_principal),
     include_document: bool = Query(default=False),
 ):
+    sup = request.app.state.supervisor
+    procs = await _process_table(sup)
+    # The read is awaited: re-read the caller's authority (see list_servers).
+    session.expire_all()
+    principal = _fresh(session, principal)
     server = _visible(principal, session, server_id)
     detail = _detail(
         server,
-        request.app.state.supervisor,
+        sup,
         session,
         copy_base_url(request),
         include_document=include_document,
+        procs=procs,
     )
     detail.tools = [
         {**tool, "comparison_scope": scope}
