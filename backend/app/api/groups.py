@@ -19,7 +19,8 @@ from sqlmodel import Session
 from starlette.requests import Request
 from starlette.responses import Response
 
-from app.api.schemas import GroupInfo, GroupRestart, GroupUpsert
+from app.api.schemas import GroupInfo, GroupMemberStatus, GroupRestart, GroupUpsert
+from app.api.servers import member_state
 from app.api.util import copy_base_url, resync_groups
 from app.auth import principal as principal_mod
 from app.auth.principal import Principal, require_admin
@@ -73,15 +74,31 @@ def _delete_group_and_tokens(session: Session, name: str, principal: Principal) 
 
 
 def _info(request: Request, session: Session, name: str, members) -> GroupInfo:
-    """One group as the API reports it, with the members an idle timeout takes out of
-    its bundle (issue #548): a group mounts only running members, and /g traffic never
-    wakes an idle one (ADR-0002)."""
+    """One group as the API reports it: each resolved member with its name, live state
+    and whether the bundle serves it now (issue #552), and the members an idle timeout
+    takes out of the bundle (issue #548): a group mounts only running members, and /g
+    traffic never wakes an idle one (ADR-0002)."""
     sup = request.app.state.supervisor
+    hub = getattr(request.app.state, "groups", None)
+    mounted = set(hub.mounted_members(name).values()) if hub is not None else set()
     idle: list[str] = []
     timed: list[str] = []
+    status: list[GroupMemberStatus] = []
     for server_id in registry.resolve(session, name) or []:
         server = repo.get_server(session, server_id)
-        if server is None or not server.enabled:
+        if server is None:
+            continue
+        status.append(
+            GroupMemberStatus(
+                id=server.id,
+                slug=server.slug,
+                name=server.name,
+                enabled=server.enabled,
+                state=member_state(server, sup, session),
+                mounted=server.id in mounted,
+            )
+        )
+        if not server.enabled:
             continue
         if sup.is_idle(server_id):
             idle.append(server_id)
@@ -93,6 +110,7 @@ def _info(request: Request, session: Session, name: str, members) -> GroupInfo:
         url=_url(request, name),
         idle_members=idle,
         idle_timeout_members=timed,
+        member_status=status,
     )
 
 

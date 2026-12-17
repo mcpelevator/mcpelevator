@@ -687,6 +687,19 @@ export interface GroupInfo {
 	/** Enabled members with an idle timeout (their own or the global default): each
 	 * leaves this group whenever it goes idle. Absent on an older backend. */
 	idle_timeout_members?: string[];
+	/** Issue #552: every resolved member with its name, live state and whether this
+	 * group serves its tools right now. Absent on an older backend. */
+	member_status?: GroupMemberStatus[];
+}
+
+export interface GroupMemberStatus {
+	id: string;
+	slug: string;
+	name: string;
+	enabled: boolean;
+	state: string;
+	/** In the group's bundle now (false for a disabled, idle, stopped or failed member). */
+	mounted: boolean;
 }
 
 /** Result of POST /api/groups/{name}/restart. A group owns no process of its own, so

@@ -213,3 +213,18 @@ def idle_drop_warning(session: Session, server) -> str | None:
         f"direct /s/{server.slug}/mcp request does. Set idle_timeout_s to 0 to keep it "
         f"in its groups."
     )
+
+
+def disabled_member_warning(session: Session, server) -> str | None:
+    """Issue #552: disabling a server keeps it a member of every group it belongs to, but
+    a group mounts only running members, so its tools leave those bundles until it is
+    enabled again. Returns the operator-facing note, or None when it is in no group."""
+    names = groups_of(session, server.id)
+    if not names:
+        return None
+    routes = ", ".join(f"/g/{n}/mcp" for n in names)
+    return (
+        f"{server.slug} is disabled but stays a member of {len(names)} "
+        f"group{'s' if len(names) != 1 else ''} ({', '.join(names)}). Its tools are out "
+        f"of {routes} until it is enabled again."
+    )

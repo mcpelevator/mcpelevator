@@ -533,8 +533,13 @@ def build(app: FastAPI) -> "_Gate":
 
     @mcp.tool(annotations=_DESTRUCTIVE)
     async def delete_server(server_id: str) -> Any:
-        """Stop and permanently delete a server, its tokens, and its group memberships."""
-        return await api("DELETE", f"/api/servers/{_seg(server_id)}")
+        """Stop and permanently delete a server, its tokens, and its group memberships.
+        ``left_groups`` names the groups it belonged to (admins only), whose /g/<name>/mcp
+        tools no longer include it."""
+        # Read the groups first: the delete prunes them and answers 204 with no body.
+        detail = await api("GET", f"/api/servers/{_seg(server_id)}")
+        await api("DELETE", f"/api/servers/{_seg(server_id)}")
+        return {"ok": True, "left_groups": detail.get("groups") or []}
 
     @mcp.tool(annotations=_ADD)
     async def clone_server(server_id: str, name: Optional[str] = None) -> Any:
@@ -567,7 +572,9 @@ def build(app: FastAPI) -> "_Gate":
 
     @mcp.tool(annotations=_WRITE)
     async def disable_server(server_id: str) -> Any:
-        """Set a server desired-stopped; the supervisor stops it."""
+        """Set a server desired-stopped; the supervisor stops it. A disabled server stays
+        a member of its groups but leaves their tools until enabled again; ``warnings``
+        names those groups (admins only)."""
         _refuse_self(server_id, "disable")
         return await api("POST", f"/api/servers/{_seg(server_id)}/disable")
 
@@ -676,6 +683,9 @@ def build(app: FastAPI) -> "_Gate":
     @mcp.tool(annotations=_READ)
     async def list_groups() -> Any:
         """Every group with its members ("*" or server ids) and its /g/<name>/mcp URL.
+        ``member_status`` lists each resolved member with its slug, name, ``enabled``,
+        live ``state`` and ``mounted`` (whether the group serves its tools right now: a
+        disabled, idle, stopped or failed member is listed but not mounted).
         ``idle_members`` are enabled members that are idle right now, so missing from the
         group's tools: group traffic never wakes them, only a direct /s/<slug>/mcp request
         does. ``idle_timeout_members`` have an idle timeout (their own or the global
