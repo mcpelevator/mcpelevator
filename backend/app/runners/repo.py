@@ -120,8 +120,9 @@ def checkout_script(
     *, expected_commit: str | None = None,
 ) -> str:
     """The POSIX script (run as ``sh -e -c``) that brings ``directory`` to ``ref`` of ``url``
-    and runs ``post_clone_script`` there when the commit, the script, or the cache location
-    it sees (``XDG_CACHE_HOME`` / ``PLAYWRIGHT_BROWSERS_PATH``) changed. Pure."""
+    and runs ``post_clone_script`` there when the commit, the script, or the cache or state
+    location it sees (``XDG_CACHE_HOME`` / ``PLAYWRIGHT_BROWSERS_PATH`` / ``XDG_DATA_HOME`` /
+    ``XDG_STATE_HOME``) changed. Pure."""
     q = shlex.quote
     # Account setup approves one exact CLI. Even the offline fallback must
     # match before touching the worktree, accepting a stamp or running a build.
@@ -154,10 +155,11 @@ fi
 {pin_guard}if [ "$(git -C "$dir" rev-parse -q --verify HEAD || true)" != "$sha" ]; then
   git -C "$dir" checkout -q --force --detach "$sha"
 fi
-# The cache paths are part of what was built: a post-clone script that installs into the
-# per-server cache (browsers, models) must rerun when that location changes, including the
-# first start after it was introduced, whose stamp predates it (app.runners.cache).
-want="$sha {script_hash} ${{XDG_CACHE_HOME:-}} ${{PLAYWRIGHT_BROWSERS_PATH:-}}"
+# The cache and state paths are part of what was built: a post-clone script that installs
+# into the per-server cache (browsers, models) or state folder must rerun when that location
+# changes, including the first start after it was introduced, whose stamp predates it
+# (app.runners.cache).
+want="$sha {script_hash} ${{XDG_CACHE_HOME:-}} ${{PLAYWRIGHT_BROWSERS_PATH:-}} ${{XDG_DATA_HOME:-}} ${{XDG_STATE_HOME:-}}"
 if [ "$(cat "$stamp" 2>/dev/null || true)" = "$want" ]; then
   echo "[mcpelevator] checkout $sha is already built"
   exit 0

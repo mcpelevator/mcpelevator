@@ -1062,8 +1062,10 @@ async def delete_server(
         # deleted id, so nothing else would ever reuse or remove it. Last, and best-effort,
         # so a filesystem hiccup can't skip the group resync above.
         await run_in_threadpool(repo_checkout.remove_checkout, get_settings().data_dir, server_id)
-        # Same for its cache directory (models, browsers): keyed by the id, so orphaned.
+        # Same for its cache directory (models, browsers) and state folder: keyed by the
+        # id, so orphaned.
         await run_in_threadpool(server_cache.remove_cache, get_settings().data_dir, server_id)
+        await run_in_threadpool(server_cache.remove_state, get_settings().data_dir, server_id)
     return Response(status_code=204)
 
 
