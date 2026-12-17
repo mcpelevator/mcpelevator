@@ -51,6 +51,14 @@ _TEARDOWN_RETRY_MAX_S = 60.0
 _SESSION_ABANDON_S = 3600
 
 
+def _drop_abandoned(sessions: dict[str, datetime]) -> None:
+    """Forget the sessions no response has carried for ``_SESSION_ABANDON_S``."""
+    cutoff = utcnow() - timedelta(seconds=_SESSION_ABANDON_S)
+    for session_id, seen in list(sessions.items()):
+        if seen < cutoff:
+            del sessions[session_id]
+
+
 class _Quarantine(NamedTuple):
     """A unit whose teardown failed: when its stop may be retried, and the delay that
     produced that time (doubled on each further failure, capped)."""
@@ -210,8 +218,12 @@ class Supervisor:
 
     def session_opened(self, server_id: str, session_id: str) -> None:
         """A proxied response carried ``mcp-session-id``: that session is open (or still
-        in use) on this server's bridge."""
-        self._sessions.setdefault(server_id, {})[session_id] = utcnow()
+        in use) on this server's bridge. Drops the server's abandoned ones first, so the
+        map only ever holds sessions seen within ``_SESSION_ABANDON_S`` even on a server
+        the idle sweep never asks about."""
+        sessions = self._sessions.setdefault(server_id, {})
+        _drop_abandoned(sessions)
+        sessions[session_id] = utcnow()
 
     def session_closed(self, server_id: str, session_id: str) -> None:
         """The client ended the session with a DELETE."""
@@ -223,10 +235,7 @@ class Supervisor:
         sessions = self._sessions.get(server_id)
         if not sessions:
             return False
-        cutoff = utcnow() - timedelta(seconds=_SESSION_ABANDON_S)
-        for session_id, seen in list(sessions.items()):
-            if seen < cutoff:
-                del sessions[session_id]
+        _drop_abandoned(sessions)
         return bool(sessions)
 
     def is_idle(self, server_id: str) -> bool:

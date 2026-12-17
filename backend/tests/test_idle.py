@@ -225,6 +225,20 @@ async def test_abandoned_session_stops_holding_idle_off(monkeypatch):
         _cleanup(sid)
 
 
+def test_abandoned_sessions_are_pruned_without_an_idle_timeout(monkeypatch):
+    """An always-on server never asks the idle question, so expiry can't wait for it:
+    recording a session drops the ones nothing has carried for the abandon ceiling."""
+    from app.supervisor import supervisor as supervisor_module
+
+    sup = Supervisor()
+    for n in range(5):
+        sup.session_opened("always-on", f"old-{n}")
+    later = utcnow() + timedelta(seconds=supervisor_module._SESSION_ABANDON_S + 1)
+    monkeypatch.setattr(supervisor_module, "utcnow", lambda: later)
+    sup.session_opened("always-on", "new")
+    assert list(sup._sessions["always-on"]) == ["new"]
+
+
 async def test_unit_stop_clears_its_sessions():
     """The sessions lived in the bridge, so any stop (operator, idle, restart after a
     crash) ends them."""
