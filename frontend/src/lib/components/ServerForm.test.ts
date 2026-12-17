@@ -491,3 +491,55 @@ describe('ServerForm built-in server auth', () => {
 		expect(offered).toEqual(['none', 'bearer', 'oauth']);
 	});
 });
+
+describe('ServerForm idle timeout on a group member (issue #548)', () => {
+	const base = { name: 'abook', runner: 'remote' as const, command: 'http://127.0.0.1:9/mcp', args: [] };
+	const warning = (target: HTMLElement) =>
+		target.querySelector<HTMLElement>('[data-testid="idle-group-warning"]');
+
+	function typeIdle(target: HTMLElement, value: string) {
+		const input = target.querySelector<HTMLInputElement>('#srv-idle-timeout')!;
+		input.value = value;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+	}
+
+	it('warns while a positive idle timeout applies, and names the groups', () => {
+		const target = render({
+			mode: 'edit',
+			initial: { ...base, idle_timeout_s: 300 },
+			groups: ['abook', 'all'],
+			onsubmit: vi.fn()
+		});
+		const text = warning(target)?.textContent?.replace(/\s+/g, ' ') ?? '';
+		expect(text).toContain('in the groups abook, all.');
+		expect(text).toContain("group traffic doesn't wake it");
+		const links = [...warning(target)!.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+		expect(links).toEqual(['/groups#group-row-abook', '/groups#group-row-all']);
+
+		typeIdle(target, '0');
+		expect(warning(target)).toBeNull();
+		typeIdle(target, '60');
+		expect(warning(target)).not.toBeNull();
+	});
+
+	it('follows the global default when the field inherits', async () => {
+		api.getSettings.mockResolvedValueOnce({ docker_runner: true, default_auth_provider: 'none', idle_timeout_s: 120 });
+		const target = render({ mode: 'edit', initial: { ...base, idle_timeout_s: null }, groups: ['abook'], onsubmit: vi.fn() });
+		await vi.waitFor(() => {
+			flushSync();
+			expect(warning(target)).not.toBeNull();
+		});
+	});
+
+	it('stays quiet for a server in no group or with the default off', async () => {
+		const lone = render({ mode: 'edit', initial: { ...base, idle_timeout_s: 300 }, onsubmit: vi.fn() });
+		expect(warning(lone)).toBeNull();
+		dispose?.();
+		api.getSettings.mockResolvedValueOnce({ docker_runner: true, default_auth_provider: 'none', idle_timeout_s: 0 });
+		const inherits = render({ mode: 'edit', initial: { ...base, idle_timeout_s: null }, groups: ['abook'], onsubmit: vi.fn() });
+		await Promise.resolve();
+		flushSync();
+		expect(warning(inherits)).toBeNull();
+	});
+});

@@ -186,6 +186,10 @@ def build(app: FastAPI) -> "_Gate":
         """Change runtime settings (admin only). Only the fields given change. A change
         that would turn on control-plane auth without an admin credential is refused.
 
+        idle_timeout_s is the idle default for every server that doesn't set its own,
+        group members included: an idle member leaves its groups until a direct /s request
+        wakes it (list_groups shows which members that affects).
+
         public_base_url sets the advertised origin and optional path prefix immediately.
         An empty string clears it. Saving a URL returns the gateway’s reachability check.
 
@@ -429,7 +433,11 @@ def build(app: FastAPI) -> "_Gate":
         clients such as claude.ai with the standard 401 challenge, and an access token
         runs calls as the user its Linked identity names; a token linked to no user is
         refused (the allowlist never applies there). See the instructions' flow.
-        Changing it doesn't restart anything, so it's safe over this connection."""
+        Changing it doesn't restart anything, so it's safe over this connection.
+        ``idle_timeout_s`` (null = the global default, 0 = never idle) stops an unused
+        server; on a group member that also takes it out of every group it belongs to
+        until a direct /s request wakes it, since group traffic doesn't wake it. The
+        response's ``warnings`` says so when that applies."""
         if changes.model_fields_set & _RESTARTING_FIELDS:
             _refuse_self(server_id, "change its exposure or tool policy")
         return await api(
@@ -580,7 +588,12 @@ def build(app: FastAPI) -> "_Gate":
 
     @mcp.tool(annotations=_READ)
     async def list_groups() -> Any:
-        """Every group with its members ("*" or server ids) and its /g/<name>/mcp URL."""
+        """Every group with its members ("*" or server ids) and its /g/<name>/mcp URL.
+        ``idle_members`` are enabled members that are idle right now, so missing from the
+        group's tools: group traffic never wakes them, only a direct /s/<slug>/mcp request
+        does. ``idle_timeout_members`` have an idle timeout (their own or the global
+        default) and leave the group each time they go idle; idle_timeout_s 0 on a member
+        keeps it in."""
         return await api("GET", "/api/groups")
 
     @mcp.tool(annotations=_WRITE)

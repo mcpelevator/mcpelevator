@@ -126,6 +126,14 @@ class ListedServer(ServerSummary):
     can_start: bool
 
 
+class ServerWritten(ServerSummary):
+    """What POST/PATCH /api/servers return: the summary plus non-fatal notes for the
+    operator. Today the only one is issue #548's: an idle timeout on a group member takes
+    it out of its groups while idle. Filled for admins only (groups are admin-owned)."""
+
+    warnings: list[str] = []
+
+
 class OAuthStatus(BaseModel):
     """Upstream-OAuth state for a remote server, surfaced so the UI can prompt the
     operator to authenticate (and warn when a re-auth is due)."""
@@ -291,6 +299,10 @@ class PublicUrlCheck(BaseModel):
 
 class ServerDetail(ServerSummary):
     public_url_check: PublicUrlCheck | None = None
+    # The names of the groups this server is a member of (issue #548), so the edit form
+    # can warn that an idle timeout takes it out of them. Admins only: groups are an
+    # admin-owned surface, so a member always reads [].
+    groups: list[str] = []
     execution: Literal["detached", "plugin-backed"] | None = None
     missing_bindings: list[str] = []
     command: str
@@ -728,6 +740,13 @@ class GroupInfo(BaseModel):
     members: GroupMembers
     # read-only, derived: the copyable /g/<name>/mcp URL
     url: str
+    # read-only, derived (issue #548): enabled members that are idle right now, so not
+    # mounted in this group's bundle. /g traffic doesn't wake them (ADR-0002); a direct
+    # /s/<slug> request does.
+    idle_members: list[str] = []
+    # read-only, derived: enabled members with an idle timeout (their own or the global
+    # default), which leave this group's bundle each time they go idle.
+    idle_timeout_members: list[str] = []
 
 
 class GroupUpsert(BaseModel):

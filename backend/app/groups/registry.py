@@ -164,3 +164,52 @@ def includes_builtin(session: Session, name: str) -> bool:
         return False
     builtin = service.get_builtin(session)
     return builtin is not None and builtin.id in members
+
+
+def groups_of(session: Session, server_id: str) -> list[str]:
+    """The names of every group that resolves to include ``server_id`` (wildcard groups
+    included, except for the built-in server, which joins only when named), in registry
+    order."""
+    found: list[str] = []
+    in_wildcard: bool | None = None  # looked up once, only if some group is "*"
+    for name, members in read(session).items():
+        if members == WILDCARD:
+            if in_wildcard is None:
+                row = repo.get_server(session, server_id)
+                in_wildcard = row is not None and row.runner != BUILTIN_RUNNER
+            if in_wildcard:
+                found.append(name)
+        elif server_id in members:
+            found.append(name)
+    return found
+
+
+def effective_idle_timeout(session: Session, server) -> int:
+    """The idle window the supervisor applies to ``server``: its own ``idle_timeout_s``,
+    else the global default; 0 = never idles. Mirrors the idle sweep in
+    ``Supervisor.reconcile_once``."""
+    if server.idle_timeout_s is not None:
+        return server.idle_timeout_s
+    return runtime_settings.idle_timeout_s(session)
+
+
+def idle_drop_warning(session: Session, server) -> str | None:
+    """Issue #548: a group's bundle mounts only RUNNING members and /g traffic never wakes
+    an idle one (ADR-0002), so an idle timeout on a group member takes it out of every
+    group it belongs to until a direct /s request wakes it. Returns the operator-facing
+    warning, or None when the server never idles or belongs to no group."""
+    timeout = effective_idle_timeout(session, server)
+    if timeout <= 0:
+        return None
+    names = groups_of(session, server.id)
+    if not names:
+        return None
+    source = "its own idle timeout" if server.idle_timeout_s is not None else "the global idle default"
+    routes = ", ".join(f"/g/{n}/mcp" for n in names)
+    return (
+        f"{server.slug} idles after {timeout}s ({source}) and is a member of "
+        f"{len(names)} group{'s' if len(names) != 1 else ''} ({', '.join(names)}). "
+        f"Once idle it drops out of {routes}, and group traffic does not wake it: only a "
+        f"direct /s/{server.slug}/mcp request does. Set idle_timeout_s to 0 to keep it "
+        f"in its groups."
+    )

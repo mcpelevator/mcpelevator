@@ -102,6 +102,23 @@
 			.filter((s): s is ServerSummary => s !== undefined);
 	}
 
+	/** Issue #548: a group serves only its RUNNING members, and group traffic never wakes
+	 *  an idle one. Read from the polled server list, so it follows wakes as they land. */
+	function idleMembers(members: ServerSummary[]): ServerSummary[] {
+		return members.filter((m) => m.enabled && m.state === 'idle');
+	}
+
+	/** Members with an idle timeout that aren't idle right now: each leaves the group the
+	 *  next time it goes idle. From the group listing (absent on an older backend). */
+	function idleTimeoutMembers(group: GroupInfo, members: ServerSummary[]): ServerSummary[] {
+		const ids = new Set(group.idle_timeout_members ?? []);
+		return members.filter((m) => ids.has(m.id) && m.state !== 'idle');
+	}
+
+	function names(list: ServerSummary[]): string {
+		return list.map((m) => m.name).join(', ');
+	}
+
 	/** Bumped whenever a lifecycle action installs a summary fresher than any list read
 	 *  already in flight can carry. A poll that started before the bump observed the row
 	 *  as it was BEFORE the action — landing it would put `running` + Stop back over a
@@ -294,6 +311,8 @@
 			<ul class="flex flex-col gap-2">
 				{#each groups as group (group.name)}
 					{@const members = groupMembers(group)}
+					{@const idleNow = idleMembers(members)}
+					{@const willIdle = idleTimeoutMembers(group, members)}
 					<li
 						id={`group-row-${group.name}`}
 						class="flex flex-col gap-2 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface-2)] px-3 py-2.5"
@@ -375,6 +394,31 @@
 							</code>
 							<CopyButton value={group.url} label={`${group.name} MCP`} text="Copy URL" />
 						</div>
+
+						{#if idleNow.length > 0 || willIdle.length > 0}
+							<div
+								class="flex flex-col gap-1 rounded-lg border px-3 py-2 text-[11px] leading-relaxed text-[var(--color-ink)]"
+								style="border-color: color-mix(in oklab, var(--color-state-starting) 45%, transparent); background-color: color-mix(in oklab, var(--color-state-starting) 8%, transparent);"
+								data-testid="group-idle-notice"
+							>
+								{#if idleNow.length > 0}
+									<p>
+										<strong>Idle, so not in this group right now:</strong>
+										{names(idleNow)}. Requests to this group don't wake
+										{idleNow.length === 1 ? 'it' : 'them'}; a request to
+										{idleNow.length === 1 ? 'its' : "each one's"} own endpoint does.
+									</p>
+								{/if}
+								{#if willIdle.length > 0}
+									<p>
+										<strong>Leaves this group when idle:</strong>
+										{names(willIdle)}. {willIdle.length === 1 ? 'It has' : 'They have'} an idle
+										timeout; set it to 0 on the server to keep
+										{willIdle.length === 1 ? 'it' : 'them'} in.
+									</p>
+								{/if}
+							</div>
+						{/if}
 
 						<!-- Members, each with its own controls. A group is only a view over its
 						     servers: what it serves is exactly what its RUNNING members expose, so
