@@ -42,6 +42,7 @@
 	import LogViewer from '#lib/components/LogViewer.svelte';
 	import RestartButton from '#lib/components/RestartButton.svelte';
 	import RunnerBadge from '#lib/components/RunnerBadge.svelte';
+	import { resourcesNote, serverResources } from '#lib/resources.js';
 	import ServerActionButton from '#lib/components/ServerActionButton.svelte';
 	import ServerLibrary from '#lib/components/ServerLibrary.svelte';
 	import ServerSkills from '#lib/components/ServerSkills.svelte';
@@ -201,6 +202,7 @@
 	});
 	const showReady = $derived(ready && readyShown);
 	const readyUrl = $derived(server?.urls.mcp ?? server?.urls.rest);
+	const resources = $derived(server ? serverResources(server) : null);
 	const toolCount = $derived(server?.tools_count ?? server?.tools.length ?? 0);
 	const readUser = getConsoleUser();
 	const isAdmin = $derived(readUser?.()?.role === 'admin');
@@ -1060,6 +1062,11 @@
 				</div>
 				<div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
 					<span class="truncate font-mono text-ink-dim">{server.slug} · {server.owner_id ? `Owner ${server.owner_name || server.owner_id}` : 'Admin-owned'}</span>
+					{#if resources}
+						<span class="whitespace-nowrap font-mono tabular-nums text-ink-dim" title={resourcesNote(server.runner)}
+							><span class="sr-only">Memory </span>{resources.memory} · {resources.processes}</span
+						>
+					{/if}
 					<a href={'/activity?server=' + encodeURIComponent(server.id)} class="text-accent underline">Activity</a>
 				</div>
 			</div>

@@ -78,6 +78,11 @@ export interface ServerSummary {
 	last_error: string | null;
 	pid: number | null;
 	port: number | null;
+	/** Resident memory (bytes) of the live bridge and every process under it, and how
+	 * many processes that is (issue #551). Null when no bridge is live or the host has
+	 * no /proc; absent on summaries from routes that don't measure (create/update). */
+	rss_bytes?: number | null;
+	processes?: number | null;
 	tools_count: number;
 	/** The discovered tools' exposed names (after hiding and renames), for search.
 	 * Optional so synthetic summaries (the group copy-menu shim) need not carry it. */
