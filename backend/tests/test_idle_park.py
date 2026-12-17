@@ -304,4 +304,9 @@ def test_the_probe_parks_a_child_running_as_the_child_user(monkeypatch):
     s = Supervisor()
     s._prepare_parking()
     assert argvs[0][0] == child_user.SETPRIV and "--reuid=65534" in argvs[0]
-    assert s.park_unavailable is None
+    # Only root can drop to another user (MCPE_CHILD_UID needs root in production
+    # too); elsewhere the probe's child can't start and parking stays off.
+    if os.geteuid() == 0:
+        assert s.park_unavailable is None
+    else:
+        assert s.park_unavailable is not None

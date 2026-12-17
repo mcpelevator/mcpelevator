@@ -8,6 +8,7 @@ counting, a SIGUSR1 counter, and a grandchild holding its own memory. The child 
 from __future__ import annotations
 
 import os
+import select
 import signal
 import stat
 import subprocess
@@ -54,18 +55,35 @@ def _status(pid: int, key: str) -> str:
     raise AssertionError(key)
 
 
+def _answer(proc: subprocess.Popen) -> str:
+    """The child's next line. A child left stopped fails the test with each of its
+    threads' states instead of hanging the run."""
+    ready, _, _ = select.select([proc.stdout], [], [], 30)
+    if not ready:
+        states = []
+        for tid in sorted(os.listdir(f"/proc/{proc.pid}/task")):
+            base = f"/proc/{proc.pid}/task/{tid}"
+            with open(f"{base}/status") as f:
+                status = dict(line.split(":", 1) for line in f if ":" in line)
+            with open(f"{base}/wchan") as f:
+                wchan = f.read()
+            states.append(f"{tid} {status['State'].strip()} tracer={status['TracerPid'].strip()} {wchan}")
+        raise AssertionError(f"child {proc.pid} did not answer: {'; '.join(states)}")
+    return proc.stdout.readline()
+
+
 class _Child:
     def __init__(self) -> None:
         self.proc = subprocess.Popen(
             [sys.executable, "-c", _CHILD],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
-        self.grandchild = int(self.proc.stdout.readline())
+        self.grandchild = int(_answer(self.proc))
 
     def ask(self) -> tuple[str, int, int]:
         self.proc.stdin.write("sum\n")
         self.proc.stdin.flush()
-        digest, ticks, seen = self.proc.stdout.readline().split()
+        digest, ticks, seen = _answer(self.proc).split()
         return digest, int(ticks), int(seen)
 
     def close(self) -> None:
@@ -217,7 +235,7 @@ def test_guard_pages_and_unreadable_regions_stay_out_of_the_dump(tmp_path):
         [sys.executable, "-c", _ODD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
     try:
-        guarded, hidden = map(int, proc.stdout.readline().split())
+        guarded, hidden = map(int, _answer(proc).split())
         parked = park.park([proc.pid], str(tmp_path / "odd.mem"))
         assert not any(r[0] <= hidden < r[1] for r in parked.regions[proc.pid])
         assert any(r[0] <= guarded < r[1] for r in parked.regions[proc.pid])
@@ -225,7 +243,7 @@ def test_guard_pages_and_unreadable_regions_stay_out_of_the_dump(tmp_path):
         proc.stdin.write("sum\n")
         proc.stdin.flush()
         page = os.sysconf("SC_PAGE_SIZE")
-        assert proc.stdout.readline().split() == [str(63 * page), str(64 * page)]
+        assert _answer(proc).split() == [str(63 * page), str(64 * page)]
     finally:
         proc.kill()
         proc.wait(timeout=10)
