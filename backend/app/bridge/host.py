@@ -1311,11 +1311,14 @@ def _child_env(spec: dict) -> dict[str, str]:
         # A source checkout runs from its own .venv, never the control plane's.
         for key in _CHECKOUT_FOREIGN_ENV:
             base.pop(key, None)
-    # The server's own cache directory (app.runners.cache), handed over by the unit in the
-    # bridge's env: XDG_CACHE_HOME / PLAYWRIGHT_BROWSERS_PATH, unless the server sets them.
+    # The server's own cache directory and state folder (app.runners.cache), handed over by
+    # the unit in the bridge's env: XDG_CACHE_HOME / PLAYWRIGHT_BROWSERS_PATH and
+    # XDG_DATA_HOME / XDG_STATE_HOME, unless the server sets them.
     cache_dir = os.environ.get(_server_cache.BRIDGE_ENV_KEY)
     cache = _server_cache.cache_env(cache_dir) if cache_dir else {}
-    return {**base, **cache, **_child_user.env(bool(cache_dir)), **server_env}
+    state_dir = os.environ.get(_server_cache.STATE_BRIDGE_ENV_KEY)
+    state = _server_cache.state_env(state_dir) if state_dir else {}
+    return {**base, **cache, **state, **_child_user.env(bool(cache_dir)), **server_env}
 
 
 def _build_oauth_auth(oauth: dict):

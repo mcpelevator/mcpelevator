@@ -692,3 +692,44 @@ def test_a_health_command_calling_docker_is_refused_on_an_enabled_server():
                 session, name="Sneaky", runner="command", command="server",
                 health_check_command="docker run --rm alpine true", enabled=True,
             )
+
+
+def test_a_wake_runs_the_health_check_before_releasing_the_held_request(tmp_path, monkeypatch):
+    """The startup check doubles as a warm-up: a request that wakes an idle server is held
+    until the check has run on the new activation, so it reaches a warmed-up server. The
+    idle window here is shorter than the startup, so the held request must also keep the
+    woken server from going idle again before it gets there."""
+    import time
+
+    monkeypatch.setattr(get_settings(), "health_interval_s", 0.05)
+    runs = tmp_path / "health-runs"
+    with TestClient(app) as client:
+        created = client.post("/api/servers", headers=LOOPBACK, json={
+            "name": "Warm wake", "runner": "command", "command": sys.executable,
+            "args": [str(FIXTURE)], "cwd": str(tmp_path), "enabled": True,
+            "auth_provider": "none", "idle_timeout_s": 1,
+            # Slow on purpose: a request released before the check ends would find one run.
+            "health_check_command": f"sleep 0.5; echo run >> {runs}",
+        })
+        assert created.status_code == 201, created.text
+        server = created.json()
+        path = f"/api/servers/{server['id']}"
+        try:
+            deadline = time.monotonic() + 60
+            while client.get(path, headers=LOOPBACK).json()["state"] != "idle":
+                assert time.monotonic() < deadline, client.get(path, headers=LOOPBACK).text
+                time.sleep(0.05)
+            assert runs.read_text().count("run") == 1
+
+            # The proxy holds a woken request for up to the instance's start timeout.
+            monkeypatch.setattr(get_settings(), "start_timeout_s", 20.0)
+            response = client.post(
+                f"/s/{server['slug']}/mcp", headers=LOOPBACK, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "ping",
+                },
+            )
+            assert response.status_code != 503, response.text
+            assert runs.read_text().count("run") == 2
+        finally:
+            client.post(path + "/disable", headers=LOOPBACK)
+            client.delete(path, headers=LOOPBACK)

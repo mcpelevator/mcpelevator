@@ -176,6 +176,89 @@ async def test_in_flight_stream_prevents_idling():
         _cleanup(sid)
 
 
+async def test_open_session_prevents_idling_until_deleted():
+    """A handshake-era MCP session sits between requests with no stream open. While it
+    is open the sweep leaves the bridge up; a DELETE of it makes the server sweepable."""
+    server = _make_server(
+        name="Sessioned", runner="npx", command="npx", enabled=True, idle_timeout_s=30
+    )
+    sid = server.id
+    sup = Supervisor()
+    sup.units[sid] = _running_unit(server)
+    sup.session_opened(sid, "abc")
+    sup._last_activity[sid] = utcnow() - timedelta(hours=1)
+    try:
+        await sup.reconcile_once()
+        assert sid in sup.units and not sup.is_idle(sid)
+        assert sup.has_open_session(sid)
+
+        sup.session_closed(sid, "abc")
+        assert not sup.has_open_session(sid)
+        await sup.reconcile_once()
+        assert sid not in sup.units and sup.is_idle(sid)
+    finally:
+        sup.units.pop(sid, None)
+        _cleanup(sid)
+
+
+async def test_abandoned_session_stops_holding_idle_off(monkeypatch):
+    """Clients often never send DELETE. A session no response has carried for the
+    abandon ceiling no longer counts, so the server idles as usual."""
+    from app.supervisor import supervisor as supervisor_module
+
+    server = _make_server(
+        name="Abandoned", runner="npx", command="npx", enabled=True, idle_timeout_s=30
+    )
+    sid = server.id
+    sup = Supervisor()
+    sup.units[sid] = _running_unit(server)
+    sup.session_opened(sid, "gone")
+    later = utcnow() + timedelta(seconds=supervisor_module._SESSION_ABANDON_S + 1)
+    monkeypatch.setattr(supervisor_module, "utcnow", lambda: later)
+    sup._last_activity[sid] = later - timedelta(hours=2)
+    try:
+        assert not sup.has_open_session(sid)
+        await sup.reconcile_once()
+        assert sid not in sup.units and sup.is_idle(sid)
+    finally:
+        sup.units.pop(sid, None)
+        _cleanup(sid)
+
+
+def test_abandoned_sessions_are_pruned_without_an_idle_timeout(monkeypatch):
+    """An always-on server never asks the idle question, so expiry can't wait for it:
+    recording a session drops the ones nothing has carried for the abandon ceiling."""
+    from app.supervisor import supervisor as supervisor_module
+
+    sup = Supervisor()
+    for n in range(5):
+        sup.session_opened("always-on", f"old-{n}")
+    later = utcnow() + timedelta(seconds=supervisor_module._SESSION_ABANDON_S + 1)
+    monkeypatch.setattr(supervisor_module, "utcnow", lambda: later)
+    sup.session_opened("always-on", "new")
+    assert list(sup._sessions["always-on"]) == ["new"]
+
+
+async def test_unit_stop_clears_its_sessions():
+    """The sessions lived in the bridge, so any stop (operator, idle, restart after a
+    crash) ends them."""
+    server = _make_server(name="Stopped", runner="npx", command="npx", enabled=True)
+    sid = server.id
+    sup = Supervisor()
+    sup.units[sid] = _running_unit(server)
+    sup.session_opened(sid, "abc")
+    try:
+        await sup.stop(sid)
+        assert not sup.has_open_session(sid)
+        sup.units[sid] = _running_unit(server)
+        sup.session_opened(sid, "def")
+        await sup.restart(sid)
+        assert not sup.has_open_session(sid)
+    finally:
+        sup.units.pop(sid, None)
+        _cleanup(sid)
+
+
 async def test_disabling_idle_timeout_resumes_quiesced_server(monkeypatch):
     """A server already idle when its effective timeout drops to 0 (per-server
     edit or global-default change) must resume — 'always running' means running."""
@@ -490,6 +573,39 @@ def test_proxy_waits_for_activation_already_in_progress():
             r = client.get(f"/s/{srv['slug']}/mcp", headers=LOOPBACK)
             assert r.status_code == 200, r.text
             assert polls["n"] > 1
+        finally:
+            client.delete(f"/api/servers/{sid}", headers=LOOPBACK)
+
+
+def test_proxy_tracks_mcp_sessions_from_responses_and_delete():
+    """A /s response that carries mcp-session-id opens that session for the server; a
+    DELETE carrying it closes it."""
+
+    async def upstream(request):
+        if request.method == "DELETE":
+            return JSONResponse({}, headers={"mcp-session-id": "s-1"})
+        return JSONResponse({"ok": True}, headers={"mcp-session-id": "s-1"})
+
+    sessioned = Starlette(
+        routes=[Route("/{path:path}", upstream, methods=["GET", "POST", "DELETE"])]
+    )
+    with TestClient(app) as client:
+        srv = create_server(client, name="sessions", auth="none")
+        sid = srv["id"]
+        try:
+            client.app.state.http = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=sessioned)
+            )
+            sup = client.app.state.supervisor
+            sup.endpoint = lambda slug: ("backend", 9000)
+            r = client.post(f"/s/{srv['slug']}/mcp", json={}, headers=LOOPBACK)
+            assert r.status_code == 200, r.text
+            assert sup.has_open_session(sid)
+            r = client.delete(
+                f"/s/{srv['slug']}/mcp", headers={**LOOPBACK, "mcp-session-id": "s-1"}
+            )
+            assert r.status_code == 200, r.text
+            assert not sup.has_open_session(sid)
         finally:
             client.delete(f"/api/servers/{sid}", headers=LOOPBACK)
 

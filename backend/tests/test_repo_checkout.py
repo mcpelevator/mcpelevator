@@ -126,6 +126,26 @@ def test_a_new_cache_location_reruns_the_post_clone_script(tmp_path, upstream):
     assert count.read_text().count("build") == 2
 
 
+def test_a_new_state_location_reruns_the_post_clone_script(tmp_path, upstream):
+    """Same as the cache: a build may install into XDG_DATA_HOME, so the first start
+    after the per-server state folder moved it is not 'already built'."""
+    import os
+
+    count = tmp_path / "builds"
+    post = f"echo build >> {count}"
+    state_vars = ("XDG_DATA_HOME", "XDG_STATE_HOME")
+    base = {k: v for k, v in os.environ.items() if k not in state_vars}
+    assert _run(tmp_path, str(upstream), post=post, env=base).returncode == 0
+    state = str(tmp_path / "state" / "srv")
+    moved = _run(
+        tmp_path, str(upstream), post=post,
+        env={**base, "XDG_DATA_HOME": state, "XDG_STATE_HOME": state},
+    )
+    assert moved.returncode == 0, moved.stderr
+    assert "already built" not in moved.stdout
+    assert count.read_text().count("build") == 2
+
+
 def test_checkout_clones_builds_once_and_rebuilds_on_change(tmp_path, upstream):
     checkout = tmp_path / "repos" / "srv"
     count = tmp_path / "builds"

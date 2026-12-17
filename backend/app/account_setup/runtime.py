@@ -62,6 +62,7 @@ class Desktop:
             {
                 **inherited,
                 **cache.cache_env(home),
+                **cache.state_env(cache.state_dir(data, server.id)),
                 **child_user.env(True),
                 **spec.env,
             },
@@ -126,6 +127,8 @@ class Desktop:
                     checkout.build_script_hash(provider.build),
                     self.env.get("XDG_CACHE_HOME", ""),
                     self.env.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+                    self.env.get("XDG_DATA_HOME", ""),
+                    self.env.get("XDG_STATE_HOME", ""),
                 )
             )
             + "\n"
@@ -142,8 +145,10 @@ class Desktop:
         child_user.own(self.root.parent)
         # The derived per-server dir, never the env's XDG_CACHE_HOME: a server can set that.
         home = cache.cache_dir(get_settings().data_dir, server.id)
-        home.mkdir(parents=True, exist_ok=True)
-        child_user.own(home)
+        state = cache.state_dir(get_settings().data_dir, server.id)
+        for directory in (home, state):
+            directory.mkdir(parents=True, exist_ok=True)
+            child_user.own(directory)
         script = checkout.checkout_script(
             provider.repo_url,
             provider.repo_ref,

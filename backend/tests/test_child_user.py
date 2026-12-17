@@ -145,6 +145,7 @@ def test_prepare_hides_the_data_dir_and_hands_over_child_dirs(child_uid, tmp_pat
         assert owners[str(data / private).rstrip("/")] == (0, 0)
     for child_owned in (
         "cache", "cache/s1", "cache/s1/model.bin", "repos", ".npm-cache", "workspaces",
+        "state",
     ):
         assert owners[str(data / child_owned)] == (99, 100)
     assert (data / "repos").is_dir() and (data / ".npm-cache").is_dir()

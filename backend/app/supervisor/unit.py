@@ -227,6 +227,12 @@ class ServerUnit:
             if server_cache.has_cache(server.runner)
             else None
         )
+        # Its state folder too: what the server keeps across idle, restart and a cache clear.
+        self.state_dir: Optional[Path] = (
+            server_cache.state_dir(get_settings().data_dir, server.id)
+            if self.cache_dir is not None
+            else None
+        )
         self.exposure = {"mcp_http": server.mcp_http, "rest_openapi": server.rest_openapi}
         # The plaintext of this server's secret env (headers too, for remote/openapi/graphql), so a
         # failure tail quoted into the standard log can't carry one: debug.scrub only
@@ -490,14 +496,16 @@ class ServerUnit:
     async def _run_attempt(self, attempt: int, max_attempts: int) -> tuple[bool, int]:
         # last_error keeps the previous attempt's failure until this one reaches running.
         self.tools = []
-        if self.cache_dir is not None:
+        for directory in (self.cache_dir, self.state_dir):
+            if directory is None:
+                continue
             try:
-                self.cache_dir.mkdir(parents=True, exist_ok=True)
-                child_user.own(self.cache_dir)
+                directory.mkdir(parents=True, exist_ok=True)
+                child_user.own(directory)
             except OSError as exc:
-                # Best effort: tools create their cache dir themselves; this only spares
+                # Best effort: tools create their XDG dirs themselves; this only spares
                 # the ones that don't.
-                self.logs.append(f"[mcpelevator] cache directory not created: {exc}")
+                self.logs.append(f"[mcpelevator] directory not created: {exc}")
         if self.spec.repo:
             await self._run_checkout(attempt, max_attempts)
         if self.spec.setup_script:
@@ -1133,10 +1141,13 @@ class ServerUnit:
             env["MCPE_DB_PATH"] = str(settings.resolved_db_path.resolve())
         if self._listener is not None:
             env["MCPE_BRIDGE_FD"] = str(self._listener.fileno())
-        # Never inherited: only a unit with a cache hands the bridge one.
+        # Never inherited: only a unit with a cache hands the bridge one (and a state folder).
         env.pop(server_cache.BRIDGE_ENV_KEY, None)
+        env.pop(server_cache.STATE_BRIDGE_ENV_KEY, None)
         if self.cache_dir is not None:
             env[server_cache.BRIDGE_ENV_KEY] = str(self.cache_dir)
+        if self.state_dir is not None:
+            env[server_cache.STATE_BRIDGE_ENV_KEY] = str(self.state_dir)
         return env
 
     def _effective_child_env(self) -> dict[str, str]:
@@ -1152,7 +1163,10 @@ class ServerUnit:
         # Same cache as the launched child, so a setup script's `npx playwright install` or
         # model download lands where the server will look. The server's env still wins.
         cache = server_cache.cache_env(self.cache_dir) if self.cache_dir is not None else {}
-        return {**base, **cache, **child_user.env(self.cache_dir is not None), **self.spec.env}
+        state = server_cache.state_env(self.state_dir) if self.state_dir is not None else {}
+        return {
+            **base, **cache, **state, **child_user.env(self.cache_dir is not None), **self.spec.env
+        }
 
     def _child_exec(self, *argv: str) -> tuple[list[str], dict[str, str]]:
         # Only a local runner's shells run third-party code; they drop to MCPE_CHILD_UID.

@@ -483,7 +483,10 @@ def build(app: FastAPI) -> "_Gate":
         its own persistent cache: ``XDG_CACHE_HOME`` and ``PLAYWRIGHT_BROWSERS_PATH`` point
         under ``<data_dir>/cache/<server id>`` (so ``npx playwright install chromium`` in a
         setup script lands where the server looks; ``env`` overrides either), and
-        clear_server_cache empties it.
+        clear_server_cache empties it. It also gets a state folder for what it keeps
+        (an index, a login): ``XDG_DATA_HOME`` and ``XDG_STATE_HOME`` point at
+        ``<data_dir>/state/<server id>``, which survives idle stops, restarts and
+        clear_server_cache, and is deleted only with the server.
         ``secret_env`` names the ``env`` keys (headers too, for remote, openapi and graphql) whose
         values are stored encrypted and never returned: each reads "<hidden>".
         ``start_timeout_s`` (setup and readiness, each per attempt) and
@@ -507,7 +510,12 @@ def build(app: FastAPI) -> "_Gate":
         failed: ..." in last_error). ``health_check_interval_s`` (10 to 86400; null = at
         startup only) also runs it periodically while the server runs: a failure marks it
         "unhealthy" (no restart, /api/health/<slug> answers 503) until a check passes.
-        Health checks are not counted as usage and never wake an idle server."""
+        Health checks are not counted as usage and never wake an idle server. The
+        startup check also runs when a request wakes an idle server, before that request
+        is let through, so a check that loads what the server needs doubles as a warm-up.
+        ``idle_timeout_s`` (null = the global default, 0 = never idle) stops a server no
+        request has reached for that many seconds; the next /s request wakes it. An open
+        MCP session on /s (until the client's DELETE, or an hour unused) keeps it up."""
         return await api("POST", "/api/servers", json=spec.model_dump(exclude_unset=True))
 
     @mcp.tool(annotations=_WRITE)
@@ -542,9 +550,10 @@ def build(app: FastAPI) -> "_Gate":
         refused (the allowlist never applies there). See the instructions' flow.
         Changing it doesn't restart anything, so it's safe over this connection.
         ``idle_timeout_s`` (null = the global default, 0 = never idle) stops an unused
-        server; on a group member that also takes it out of every group it belongs to
-        until a direct /s request wakes it, since group traffic doesn't wake it. The
-        response's ``warnings`` says so when that applies."""
+        server (see create_server: an open /s session keeps it up, and a health check
+        warms it up on the wake); on a group member that also takes it out of every group
+        it belongs to until a direct /s request wakes it, since group traffic doesn't wake
+        it. The response's ``warnings`` says so when that applies."""
         if changes.model_fields_set & _RESTARTING_FIELDS:
             _refuse_self(server_id, "change its exposure or tool policy")
         return await api(
@@ -615,7 +624,8 @@ def build(app: FastAPI) -> "_Gate":
         (``<data_dir>/cache/<server id>``: its downloaded models, Playwright browsers and
         anything else under its default XDG_CACHE_HOME) — e.g. to drop a download that was
         cached corrupt. A location the server's ``env`` sets instead (XDG_CACHE_HOME /
-        PLAYWRIGHT_BROWSERS_PATH) is never touched. An enabled server is stopped first and
+        PLAYWRIGHT_BROWSERS_PATH) is never touched, and neither is its state folder
+        (``<data_dir>/state/<server id>``). An enabled server is stopped first and
         restarted after (it re-downloads on start); returns ``freed_bytes``."""
         return await api("POST", f"/api/servers/{_seg(server_id)}/cache/clear")
 
