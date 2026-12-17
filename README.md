@@ -1165,6 +1165,8 @@ Determinism:
 - **Empty group** (declared but no running members) → a valid, tool-less bundle: `initialize` succeeds and `tools/list` is `[]`; members appear as they start.
 - **Unknown member id** → rejected when you write the group (`400`), and the registry is re-validated at **startup** — an id that references no registered server (only reachable by hand-editing the database, since writes validate and deletes prune) **fails the boot loudly**, naming the offending group and server id.
 
+**What a group serves now.** `GET /api/groups` (and the control server's `list_groups`) gives each group a `member_status` list: every resolved member, `"*"` groups included, with its `id`, `slug`, `name`, `enabled`, live `state`, and `mounted` (whether the bundle serves its tools right now). A member that is disabled, idle, stopped or failed stays in the registry but is not mounted. Disabling a server answers with `warnings` naming the groups it leaves until it is enabled again, and the control server's `delete_server` returns `left_groups`, the groups the deleted server was pruned from (both for admins only, since groups are theirs to see).
+
 Scope a bearer token to a group with `group:<name>` (in the token's scope field). Such a token authorizes `/g/<name>` and nothing else; an `all`-scoped token authorizes every server and every group.
 
 > **Changelog:** the previous single unified endpoint at `/s/all/mcp` (the `unified_endpoint` / `unified_servers` settings) has been **removed** in favor of the group registry above. Recreate its behavior by declaring a group named `all` with members `"*"`.

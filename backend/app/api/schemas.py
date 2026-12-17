@@ -735,6 +735,22 @@ class SettingsUpdate(BaseModel):
 GroupMembers = Union[Literal["*"], list[StrictStr]]
 
 
+class GroupMemberStatus(BaseModel):
+    """One resolved member of a group as the operator needs to see it (issue #552):
+    what it is, whether it is enabled, its live state, and whether this group's bundle
+    serves its tools right now."""
+
+    id: str
+    slug: str
+    name: str
+    enabled: bool
+    # The same live state the server list shows (running, idle, starting, failed, ...).
+    state: str
+    # In this group's bundle now. False for a disabled, stopped, idle or failed member,
+    # one with mcp_http off, or one the group's auth rule leaves out.
+    mounted: bool
+
+
 class GroupInfo(BaseModel):
     name: str
     members: GroupMembers
@@ -747,6 +763,10 @@ class GroupInfo(BaseModel):
     # read-only, derived: enabled members with an idle timeout (their own or the global
     # default), which leave this group's bundle each time they go idle.
     idle_timeout_members: list[str] = []
+    # read-only, derived (issue #552): every resolved member (a "*" group's included),
+    # in member order, with its name and state, so a client needn't join against the
+    # server list to learn what a group actually serves.
+    member_status: list[GroupMemberStatus] = []
 
 
 class GroupUpsert(BaseModel):

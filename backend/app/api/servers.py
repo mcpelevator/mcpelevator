@@ -121,6 +121,12 @@ def _live_state(server: Server, sup, session: Session):
     return state, error, pid, port, visible_tools(session, server, tools or []), status
 
 
+def member_state(server: Server, sup, session: Session) -> str:
+    """Just the live state name the server list shows, for callers that report a server
+    without its tools (a group's member status, issue #552)."""
+    return _observed_state(server, sup, session)[0]
+
+
 def _observed_state(server: Server, sup, session: Session):
     unit = sup.unit(server.id)
     requested_at = sup.activation_requested_at(server.id)
@@ -1326,7 +1332,7 @@ async def enable_server(
     return _summary(server, sup, session, copy_base_url(request))
 
 
-@router.post("/servers/{server_id}/disable", response_model=ServerSummary)
+@router.post("/servers/{server_id}/disable", response_model=ServerWritten)
 async def disable_server(
     server_id: str,
     request: Request,
@@ -1342,7 +1348,13 @@ async def disable_server(
     sup = request.app.state.supervisor
     sup.cancel_activation_request(server_id)
     sup.nudge()
-    return _summary(server, sup, session, copy_base_url(request))
+    # Issue #552: a disabled server stays a member of its groups but leaves their
+    # bundles, so say which. Admins only, since groups are theirs to see.
+    warning = group_registry.disabled_member_warning(session, server) if principal.is_admin else None
+    return ServerWritten(
+        **_summary(server, sup, session, copy_base_url(request)).model_dump(),
+        warnings=[warning] if warning else [],
+    )
 
 
 @router.post("/servers/{server_id}/retry", response_model=ServerSummary)
