@@ -545,8 +545,11 @@ async def list_servers(
 ):
     sup = request.app.state.supervisor
     base = copy_base_url(request)
-    # Read first: no await between the visibility check and the response.
     procs = await _process_table(sup)
+    # The read is awaited: re-read the caller's authority (a demotion or revocation may
+    # have landed meanwhile) and check visibility after it, with no await until the reply.
+    session.expire_all()
+    principal = _fresh(session, principal)
     servers = policy.visible_servers(principal, repo.list_servers(session))
 
     @cache
@@ -681,8 +684,10 @@ async def get_server(
     include_document: bool = Query(default=False),
 ):
     sup = request.app.state.supervisor
-    # Read first: no await between the visibility check and the response.
     procs = await _process_table(sup)
+    # The read is awaited: re-read the caller's authority (see list_servers).
+    session.expire_all()
+    principal = _fresh(session, principal)
     server = _visible(principal, session, server_id)
     detail = _detail(
         server,

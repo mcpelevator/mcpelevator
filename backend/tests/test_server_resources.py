@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, delete
 
-from conftest import LOOPBACK
+from conftest import LOOPBACK, mint_token
 
 from app.db import get_engine
 from app.db.models import Server, Token, User
@@ -26,6 +26,7 @@ from app.registry import settings as runtime_settings
 from app.supervisor import resources
 from app.supervisor.supervisor import Supervisor
 from app.supervisor.unit import ServerUnit
+from app.util import hash_token
 
 linux_only = pytest.mark.skipif(resources.snapshot() is None, reason="needs a readable /proc")
 
@@ -312,3 +313,28 @@ def test_the_public_health_route_stays_coarse(client, busy_server):
     the figures are added by the control MCP's tool, not the route."""
     body = client.get(f"/api/health/{busy_server['slug']}", headers=LOOPBACK).json()
     assert set(body) == {"slug", "running", "status"}
+
+
+@linux_only
+@pytest.mark.parametrize("route", ["list", "detail"])
+def test_a_credential_revoked_during_the_scan_is_refused(client, busy_server, monkeypatch, route):
+    """The /proc read is awaited, so the caller's authority is re-read after it: a token
+    revoked meanwhile gets the standard 401, not the inventory."""
+    from app.db import repo
+
+    raw = mint_token("control")
+    auth = {**LOOPBACK, "authorization": f"Bearer {raw}"}
+    with Session(get_engine()) as s:
+        runtime_settings.write(s, {"control_plane_auth": "always"})
+    real = resources.snapshot
+
+    def revoke_then_read(proc=None):
+        with Session(get_engine()) as s:
+            token = repo.get_token_by_hash(s, hash_token(raw))
+            s.delete(token)
+            s.commit()
+        return real(proc)
+
+    monkeypatch.setattr(resources, "snapshot", revoke_then_read)
+    path = "/api/servers" if route == "list" else f"/api/servers/{busy_server['id']}"
+    assert client.get(path, headers=auth).status_code == 401
