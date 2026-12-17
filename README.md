@@ -291,6 +291,17 @@ freed. A location set by the server's own `env` override is not cleared. It need
 restarted after the delete, so it downloads afresh; a disabled one is only cleared.
 Deleting a server deletes its cache directory.
 
+#### Per-server state
+
+The same servers also get a state folder, `<data_dir>/state/<server id>`
+(`/data/state/<id>` in Docker), set as both `XDG_DATA_HOME` and `XDG_STATE_HOME` for the
+setup script, the post-clone script and the server. It is the place for what a server
+means to keep, like a project index, a login or a local database, so a server that
+follows the XDG conventions keeps it across idle stops, restarts and container recreates
+without any setup. **Clear cache** leaves it alone. Deleting the server deletes it, and
+a server export never includes it. Setting either variable in the server's `env`
+overrides it for that server.
+
 Each startup attempt runs setup, launches the bridge, and checks readiness. Setup and
 readiness each get a separate `MCPE_START_TIMEOUT_S` window. A server can set its own
 **startup timeout** (`start_timeout_s`, and `repo_build_timeout_s` for a repository
@@ -319,7 +330,10 @@ while the server is running: a failure marks the server `unhealthy` — `/api/he
 answers 503 and `/s/<slug>` stops routing to it — without restarting it, and a later
 passing check returns it to `running`. Checks are never counted as usage, never run
 against an idle server, and never keep one awake. A change applies from the next start or
-check and never restarts a running server.
+check and never restarts a running server. Since the startup check also runs when a
+request wakes an idle server, and the proxy holds that request until the check passes, a
+check that loads what the server needs (opening a project, building an index) doubles
+as a warm-up: the first real call after a wake finds the server ready.
 
 Stopping a server mid-setup (a disable, a restart, or the setup's own timeout) kills the
 script. A package install killed part-way leaves dpkg interrupted, and from then on
@@ -388,6 +402,18 @@ Keep a server that clients reach only through a group at `0`. The server form, t
 `update_server` response (`warnings`) and the Groups page all point this out, and
 `GET /api/groups` lists each group's `idle_members` (idle now, not mounted) and
 `idle_timeout_members` (will leave the group whenever they go idle).
+
+An open MCP session on `/s/<slug>` holds idle shutdown off. A client on a handshake-era
+protocol keeps a session (`mcp-session-id`) between calls, and stopping the bridge would
+end it under the client, so the server stays up until the client ends the session with
+a `DELETE`. Clients often never send one, so a session no request has used for an hour
+stops counting. Stopping or restarting the server ends its sessions. Sessionless
+clients (the `2026-07-28` protocol) have nothing to hold open, and group (`/g`) sessions
+don't count. A request that wakes a server also keeps it awake until the request gets
+there, even when the startup takes longer than the idle window. What a server keeps in
+its state folder (see **Per-server state**) survives the stop, and a health check can
+warm it back up on the wake (see the health check above).
+
 A request waiting on a client's answer (see below) keeps the group members it reached
 running until it resumes or ends. Through `/s`, the control plane can't see a server
 waiting like this, so a server whose idle timeout is shorter than its client takes to
@@ -928,7 +954,7 @@ Restart with `MCPE_PLUGIN_RECOVERY=false`. The admin who previewed an upgrade ca
 | `MCPE_MINT_ADMIN_TOKEN` | `false` | Force-mint a fresh admin token on boot and print it (recovery for a lost token); unset after grabbing it |
 | `MCPE_ALLOW_PRIVATE_LAN` | `false` | First-boot seed for the LAN-access setting (headless bootstrap); see **Security** |
 | `MCPE_DOCKER_RUNNER` | `false` | First-boot seed for the (root-equivalent) docker-runner setting; needs the Docker socket mounted or a dind sidecar |
-| `MCPE_CHILD_UID` / `MCPE_CHILD_GID` | _(unset)_ | Run every npx/uvx/command server's processes (setup, checkout and health shells, and the server) as this unprivileged UID/GID via `setpriv`, with no supplementary groups and `no_new_privs`, instead of as root. The GID defaults to the UID. At boot the data directory becomes private to root and the server caches, checkouts, `home/` (their `HOME`) and `account-vault/` are handed to that user. Setup scripts can no longer `apt-get install` (use `MCPE_APT_PACKAGES`). See [docs/security.md](docs/security.md) |
+| `MCPE_CHILD_UID` / `MCPE_CHILD_GID` | _(unset)_ | Run every npx/uvx/command server's processes (setup, checkout and health shells, and the server) as this unprivileged UID/GID via `setpriv`, with no supplementary groups and `no_new_privs`, instead of as root. The GID defaults to the UID. At boot the data directory becomes private to root and the server caches and state folders, checkouts, `home/` (their `HOME`) and `account-vault/` are handed to that user. Setup scripts can no longer `apt-get install` (use `MCPE_APT_PACKAGES`). See [docs/security.md](docs/security.md) |
 | `MCPE_CATALOG_MIRROR` | `true` | Keep a local copy of each catalog directory, synced in the background, so browsing survives an upstream outage; `false` always asks the upstream live |
 | `MCPE_GLAMA_API_KEY` | _(none)_ | API key for the Glama directory ([create one](https://glama.ai/settings/api-keys)); the catalog only offers Glama when it's set |
 | `MCPE_CONTROL_MCP` | `true` | Provision the built-in mcpelevator MCP server on boot when it's missing; `false` skips that (an existing one stays, turn it off in Runtime) |
@@ -960,7 +986,7 @@ Restart with `MCPE_PLUGIN_RECOVERY=false`. The admin who previewed an upgrade ca
 | `MCPE_LOG_LEVEL` | `INFO` | Level of mcpelevator's own log lines when debug mode is off: server starts, failures with the reason and the server's last output lines, crashes, idle stops. `WARNING` keeps only failures |
 | `MCPE_DEBUG` | `false` | Debug mode: TRACE-level logs everywhere (bridges too), a full trace of every request with secrets scrubbed, crash reporting, and `GET /api/debug`; see **Debug mode** |
 | `MCPE_APT_PACKAGES` | _(none)_ | Global, space-separated extra Debian packages installed before mcpelevator starts (Docker image only), not per-server `setup_script`. A failed install warns and boot continues; packages must be reinstalled after container replacement |
-| `MCPE_DATA_DIR` | `./data` | SQLite + caches, including each local server's own `cache/<server id>` (`XDG_CACHE_HOME` / `PLAYWRIGHT_BROWSERS_PATH` for its setup script and child; see **Per-server cache**) |
+| `MCPE_DATA_DIR` | `./data` | SQLite + caches, including each local server's own `cache/<server id>` (`XDG_CACHE_HOME` / `PLAYWRIGHT_BROWSERS_PATH` for its setup script and child; see **Per-server cache**) and `state/<server id>` (`XDG_DATA_HOME` / `XDG_STATE_HOME`; see **Per-server state**) |
 | `MCPE_FRONTEND_DIR` | `../frontend/build` | Built SPA to serve |
 | `MCPE_PORT_RANGE_START` / `_END` | `20000` / `20200` | Loopback ports for bridge processes (end exclusive). The supervisor binds each port and hands the open socket to its bridge, so a port in use is skipped and a chosen one can't be taken before the bridge starts. Keep the range below the OS ephemeral range (Linux 32768-60999, macOS 49152-65535). |
 | `MCPE_MAX_RUNNING` | `50` | Cap on concurrent running servers |

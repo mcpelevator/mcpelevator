@@ -241,7 +241,7 @@ it. Their `HOME` is `<data>/home`, shared by every local server and kept when a 
 cleared, and the account vault (the Secret Service bus and keyring) runs as the same user.
 A different UID can't read the control plane's or the bridge's `/proc/<pid>/environ`, and
 without the socket's group it can't use a mounted `/var/run/docker.sock`. At boot the data
-directory is set to `0711` and every entry in it except the child roots (`cache/`, `repos/`, `workspaces/`,
+directory is set to `0711` and every entry in it except the child roots (`cache/`, `state/`, `repos/`, `workspaces/`,
 the npm and uv caches) to root-only, and the control plane's umask becomes `077`, so the database,
 `env.key` and OAuth tokens stay out of reach. The bridge itself stays root: it reads the
 registry. Docker-runner containers are unaffected. Plugin workspaces (`workspaces/`) belong to

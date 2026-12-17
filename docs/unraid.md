@@ -111,6 +111,9 @@ its `ms-playwright` subdirectory, so downloaded models and Playwright browsers s
 (a setup script's `npx playwright install chromium` lands where the server looks). If a
 download was cached corrupt, **Clear cache** on the server page deletes that server's
 directory (not a location its `env` overrides to) and restarts it if it's enabled.
+Each one also gets a state folder, `/data/state/<server id>`, as `XDG_DATA_HOME` and
+`XDG_STATE_HOME`, for what it means to keep (an index, a login). Clear cache leaves it
+alone; deleting the server deletes it.
 Use `MCPE_APT_PACKAGES` for global Debian packages needed by every server, not as a
 per-server setup script. Those packages are installed again after container replacement.
 
@@ -224,6 +227,7 @@ server's own downloads) are safely regenerable, and you can exclude them from ba
 you exclude `cache/`, exclude `repos/` (repository checkouts, also regenerable) with it: a
 restored build stamp there would skip the post-clone script that filled the cache. The
 share grows with the models and browsers servers download, so give appdata room for them.
+Back up `state/`: it holds what each local server keeps on purpose and can't be regenerated.
 The CA **Appdata Backup** plugin covers it.
 
 ## If you switch to bridge networking

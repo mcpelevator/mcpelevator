@@ -597,8 +597,9 @@ class Supervisor:
 
             # Idle sweep: a RUNNING unit whose idle window (per-server override, else
             # the global default; 0 = never) has passed with no proxy traffic, no
-            # request/stream still in flight AND no MCP session open is quiesced — bridge stopped, state
-            # "idle", tools kept for the UI. The proxy wakes it on the next /s request.
+            # request/stream still in flight AND no MCP session open is quiesced: bridge
+            # stopped, state "idle", tools kept for the UI. The proxy wakes it on the next
+            # /s request.
             timeout = (
                 server.idle_timeout_s if server.idle_timeout_s is not None else default_idle
             )
