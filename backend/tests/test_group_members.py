@@ -66,7 +66,11 @@ def _call(client, tool: str, args: dict | None = None):
     assert r.status_code == 200, r.text
     msg = next(json.loads(line[5:]) for line in r.text.splitlines() if line.startswith("data:"))
     result = msg["result"]
-    return result["isError"], json.loads(result["content"][0]["text"])
+    text = result["content"][0]["text"]
+    try:
+        return result["isError"], json.loads(text)
+    except ValueError:  # an error result is plain text ("404: server not found")
+        return result["isError"], text
 
 
 # --- member status ------------------------------------------------------------- #
