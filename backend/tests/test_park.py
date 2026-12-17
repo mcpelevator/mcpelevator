@@ -8,6 +8,7 @@ counting, a SIGUSR1 counter, and a grandchild holding its own memory. The child 
 from __future__ import annotations
 
 import os
+import platform
 import select
 import signal
 import stat
@@ -56,26 +57,35 @@ def _status(pid: int, key: str) -> str:
 
 
 def _answer(proc: subprocess.Popen) -> str:
-    """The child's next line. A child left stopped fails the test with each of its
-    threads' states instead of hanging the run."""
+    """The child's next line. A child that stopped answering fails the test with how it
+    ended (or each thread's state, if it's stuck) instead of hanging the run. Its
+    stderr (``-X faulthandler``) shows a fatal signal's stack in the captured output."""
     ready, _, _ = select.select([proc.stdout], [], [], 30)
-    if not ready:
-        states = []
-        for tid in sorted(os.listdir(f"/proc/{proc.pid}/task")):
-            base = f"/proc/{proc.pid}/task/{tid}"
-            with open(f"{base}/status") as f:
-                status = dict(line.split(":", 1) for line in f if ":" in line)
-            with open(f"{base}/wchan") as f:
-                wchan = f.read()
-            states.append(f"{tid} {status['State'].strip()} tracer={status['TracerPid'].strip()} {wchan}")
-        raise AssertionError(f"child {proc.pid} did not answer: {'; '.join(states)}")
-    return proc.stdout.readline()
+    line = proc.stdout.readline() if ready else ""
+    if line:
+        return line
+    end = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if end is not None:
+        how = {os.CLD_EXITED: "exited", os.CLD_KILLED: "killed by", os.CLD_DUMPED: "dumped core on"}
+        raise AssertionError(
+            f"child {proc.pid} {how.get(end.si_code, end.si_code)} {end.si_status}"
+            f" (kernel {platform.release()})"
+        )
+    states = []
+    for tid in sorted(os.listdir(f"/proc/{proc.pid}/task")):
+        base = f"/proc/{proc.pid}/task/{tid}"
+        with open(f"{base}/status") as f:
+            status = dict(line.split(":", 1) for line in f if ":" in line)
+        with open(f"{base}/wchan") as f:
+            wchan = f.read()
+        states.append(f"{tid} {status['State'].strip()} tracer={status['TracerPid'].strip()} {wchan}")
+    raise AssertionError(f"child {proc.pid} did not answer: {'; '.join(states)}")
 
 
 class _Child:
     def __init__(self) -> None:
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", _CHILD],
+            [sys.executable, "-X", "faulthandler", "-c", _CHILD],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         self.grandchild = int(_answer(self.proc))
@@ -104,6 +114,34 @@ def child():
 
 def test_probe_passes_on_this_host(tmp_path):
     assert park.probe(tmp_path) is None
+
+
+def test_probe_fails_when_a_park_kills_its_child(tmp_path, monkeypatch):
+    # A host where parking kills processes, even now and then, must never park.
+    real = park.wake
+
+    def wake_then_die(parked):
+        ok = real(parked)
+        for pid in set(parked.threads.values()) | {p for p in parked.segments}:
+            os.kill(pid, signal.SIGKILL)
+        return ok
+
+    monkeypatch.setattr(park, "wake", wake_then_die)
+    assert park.probe(tmp_path) == "the probe child died across a test park"
+
+
+def test_probe_fails_when_a_park_changes_its_childs_memory(tmp_path, monkeypatch):
+    real = park._restore
+
+    def restore_all_but_the_data(parked):
+        # The 4 MiB buffer is the largest run: leave it dropped, so it reads back zero.
+        for segments in parked.segments.values():
+            if segments:
+                segments.remove(max(segments, key=lambda segment: segment[2]))
+        return real(parked)
+
+    monkeypatch.setattr(park, "_restore", restore_all_but_the_data)
+    assert park.probe(tmp_path) == "the probe child's memory changed across a test park"
 
 
 def test_park_drops_memory_and_wake_restores_state_and_thread(child, tmp_path):
@@ -232,7 +270,7 @@ def test_guard_pages_and_unreadable_regions_stay_out_of_the_dump(tmp_path):
     # region the process can't read itself needs a forced read that some kernels
     # refuse. Both stay resident and out of the dump; the rest of the tree parks.
     proc = subprocess.Popen(
-        [sys.executable, "-c", _ODD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        [sys.executable, "-X", "faulthandler", "-c", _ODD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
     try:
         guarded, hidden = map(int, _answer(proc).split())

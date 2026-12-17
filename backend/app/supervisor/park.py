@@ -470,28 +470,57 @@ def probe(dump_dir: os.PathLike | str, argv: Optional[Sequence[str]] = None, env
     argv = list(argv or [sys.executable, "-c", PROBE_SCRIPT])
     try:
         child = subprocess.Popen(
-            argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except OSError as exc:
         return f"probe child could not start: {exc}"
-    try:
+
+    def answer() -> bytes:
         ready, _, _ = select.select([child.stdout], [], [], 10)
-        if not ready or child.stdout.readline().strip() != b"ready":
+        return child.stdout.readline().strip() if ready else b""
+
+    try:
+        digest = answer()
+        if not digest:
             return "probe child did not start"
         path = os.path.join(os.fspath(dump_dir), f".probe-{os.getpid()}.mem")
-        try:
-            parked = park([child.pid], path)
-        except (ParkError, OSError) as exc:
-            return f"a test park failed: {exc}"
-        if not wake(parked):
-            return "a test wake failed"
+        # Several rounds, each checked: a host where a park corrupts or kills a process
+        # must never park, even if it only does so now and then.
+        for _ in range(_PROBE_ROUNDS):
+            try:
+                parked = park([child.pid], path)
+            except (ParkError, OSError) as exc:
+                return f"a test park failed: {exc}"
+            if not wake(parked):
+                return "a test wake failed"
+            try:
+                child.stdin.write(b"\n")
+                child.stdin.flush()
+            except OSError:
+                return "the probe child died across a test park"
+            got = answer()
+            if got != digest:
+                return "the probe child died across a test park" if not got else (
+                    "the probe child's memory changed across a test park"
+                )
         return None
     finally:
         with contextlib.suppress(OSError):
             child.kill()
         child.wait()
+        with contextlib.suppress(OSError):
+            child.stdin.close()
         child.stdout.close()
 
 
-PROBE_SCRIPT = "print('ready', flush=True); import time; time.sleep(60)"
+_PROBE_ROUNDS = 3
+# Known memory plus a thread, like a server: answers each stdin line with its digest.
+PROBE_SCRIPT = (
+    "import hashlib, os, sys, threading, time\n"
+    "data = bytearray(os.urandom(1 << 22))\n"
+    "threading.Thread(target=lambda: [time.sleep(0.01) for _ in iter(int, 1)], daemon=True).start()\n"
+    "print(hashlib.sha256(data).hexdigest(), flush=True)\n"
+    "for _ in sys.stdin:\n"
+    "    print(hashlib.sha256(data).hexdigest(), flush=True)\n"
+)
