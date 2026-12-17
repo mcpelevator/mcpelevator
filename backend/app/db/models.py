@@ -255,6 +255,10 @@ class Server(SQLModel, table=True):
     # inherit the `idle_timeout_s` runtime setting; 0 = never idle this server.
     # Excluded from config_hash — changing it must not bounce a running bridge.
     idle_timeout_s: Optional[int] = None
+    # What going idle does: "stop" or "park" (freeze in place, memory on disk; see
+    # app.supervisor.park). NULL = inherit the `idle_mode` runtime setting. Outside
+    # config_hash like idle_timeout_s.
+    idle_mode: Optional[str] = None
 
     # Startup deadlines, in seconds: ``start_timeout_s`` bounds the setup script and the
     # readiness wait (each, per attempt), ``repo_build_timeout_s`` the checkout + post-clone

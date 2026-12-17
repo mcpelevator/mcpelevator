@@ -118,7 +118,10 @@ def _persist() -> None:
 
 async def record_connection() -> bool:
     try:
-        await asyncio.to_thread(_persist)
+        # Shielded: the reply has gone out, and a client hanging up right after it
+        # cancels this request's task. Unshielded, that cancel can drop the write
+        # before a worker thread picks it up.
+        await asyncio.shield(asyncio.to_thread(_persist))
         return True
     except Exception:
         # Bookkeeping must never interrupt a client. Retry on its next request.

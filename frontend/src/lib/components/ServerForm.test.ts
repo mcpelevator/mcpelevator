@@ -543,3 +543,27 @@ describe('ServerForm idle timeout on a group member (issue #548)', () => {
 		expect(warning(inherits)).toBeNull();
 	});
 });
+
+describe('ServerForm idle mode (issue #554)', () => {
+	const base = { name: 'abook', runner: 'remote' as const, command: 'http://127.0.0.1:9/mcp', args: [] };
+	function submit(target: HTMLElement) {
+		target.querySelector('form')?.dispatchEvent(
+			new SubmitEvent('submit', { bubbles: true, cancelable: true })
+		);
+	}
+
+	it('seeds the stored mode and submits a change, blank meaning inherit', () => {
+		const onsubmit = vi.fn();
+		const target = render({ mode: 'edit', initial: { ...base, idle_mode: 'park' }, onsubmit });
+		const select = target.querySelector<HTMLSelectElement>('#srv-idle-mode')!;
+		expect(select.value).toBe('park');
+		submit(target);
+		expect(onsubmit).toHaveBeenLastCalledWith(expect.objectContaining({ idle_mode: 'park' }));
+
+		select.value = '';
+		select.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		submit(target);
+		expect(onsubmit).toHaveBeenLastCalledWith(expect.objectContaining({ idle_mode: null }));
+	});
+});

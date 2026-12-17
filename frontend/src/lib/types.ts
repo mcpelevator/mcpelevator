@@ -294,6 +294,9 @@ export interface ServerDetail extends ServerSummary {
 	/** Idle quiescence override in seconds: null = inherit the global setting,
 	 * 0 = never idle this server out. */
 	idle_timeout_s: number | null;
+	/** What going idle does: stop the processes, or park them in memory on disk;
+	 * null = inherit the global setting. */
+	idle_mode: IdleMode | null;
 	/** Startup deadline in seconds for setup and for readiness (each, per attempt);
 	 * null = inherit MCPE_START_TIMEOUT_S. */
 	start_timeout_s: number | null;
@@ -392,6 +395,8 @@ export interface ServerCreate {
 	oauth_client_mode?: ServerOauthClientMode;
 	/** Idle quiescence override in seconds (null = inherit, 0 = never idle). */
 	idle_timeout_s?: number | null;
+	/** What going idle does (null = inherit the global setting). */
+	idle_mode?: IdleMode | null;
 	/** Startup deadlines in seconds, 1..86400 (null = inherit the instance default). */
 	start_timeout_s?: number | null;
 	repo_build_timeout_s?: number | null;
@@ -624,6 +629,8 @@ export interface SettingsInfo {
 	oauth_scopes: string[];
 	/** Default idle quiescence in seconds for servers set to inherit (0 = off). */
 	idle_timeout_s: number;
+	/** What going idle does for servers that don't set their own idle_mode. */
+	idle_mode: IdleMode;
 	/** How long per-server / per-tool usage counters are kept, in days (0 = forever).
 	 * A usage view never reaches further back than this. */
 	usage_retention_days: number;
@@ -834,3 +841,6 @@ export interface OpenapiPreview {
 	operations: number;
 	error: string | null;
 }
+
+/** "stop" ends an idle server's processes; "park" freezes them with their memory on disk. */
+export type IdleMode = 'stop' | 'park';

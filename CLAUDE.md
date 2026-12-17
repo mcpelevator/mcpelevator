@@ -32,7 +32,13 @@ One FastAPI process serves three surfaces in a single port (`backend/app/main.py
   The supervisor also owns **idle quiescence**: an enabled server
   with no proxy traffic inside its idle window (per-server `idle_timeout_s`, else the
   `idle_timeout_s` runtime setting; 0 = off) is stopped into an `idle` state, and the proxy wakes
-  it on the next `/s` request, holding the request until readiness (ADR-0002).
+  it on the next `/s` request, holding the request until readiness (ADR-0002). With
+  `idle_mode` `park` (per server, else the runtime setting; outside `config_hash`) the sweep
+  instead parks the whole unit tree (`supervisor/park.py`, ADR-0006): ptrace freezes it on one
+  tracer thread, private memory goes to a 0600 `<data_dir>/parked/<id>.mem`, an injected
+  `madvise` drops it, and the unit stays registered reading `idle`. The wake's reconcile pass
+  writes it back and detaches instead of a fresh activation. Every failure falls back to stop
+  (or a cold start), and any `_stop` discards a parked tree first.
 - **One bridge process per enabled server** (`bridge/`, `runners/`): each runs its own uvicorn on
   a loopback port hosting a FastMCP proxy of the stdio command (or an upstream HTTP/SSE URL),
   fault-isolated with a real PID and logs. When the server's `rest_openapi` exposure is on, the

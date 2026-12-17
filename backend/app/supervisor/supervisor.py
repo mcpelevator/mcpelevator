@@ -16,8 +16,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import sys
+import time
 from datetime import datetime, timedelta
 from functools import partial
+from pathlib import Path
 from typing import Awaitable, Callable, NamedTuple, Optional
 
 from sqlmodel import Session
@@ -28,7 +32,9 @@ from app.db.models import Server, utcnow
 from app.plugins.publication_activation import observe_activation
 from app.registry import service as registry_service
 from app.registry import settings as runtime_settings
+from app.runners import child_user
 from app.runners.docker import DOCKER_BIN, LABEL_KEY
+from app.supervisor import park
 from app.supervisor.ports import PortAllocator
 from app.supervisor.unit import HealthCheck, ServerUnit
 
@@ -44,6 +50,12 @@ _PS_FORMAT = '{{.ID}} {{.Label "' + LABEL_KEY + '"}}'
 # reconcile loop past its interval wait — so an unthrottled retry would spin.
 _TEARDOWN_RETRY_MIN_S = 1.0
 _TEARDOWN_RETRY_MAX_S = 60.0
+
+
+def parked_dir() -> Path:
+    """Where parked servers' memory dumps live. They hold whatever the server had in RAM,
+    secrets included: root-only, never under cache/, never exported."""
+    return get_settings().data_dir / "parked"
 
 
 class _Quarantine(NamedTuple):
@@ -98,6 +110,12 @@ class Supervisor:
         self._last_activity: dict[str, datetime] = {}
         self._idle: set[str] = set()
         self._in_flight: dict[str, int] = {}
+        # Idle mode "park" (issue #554): the parked trees (each id is also in ``_idle``
+        # and keeps its unit, reading "idle"), when each server last woke from a park,
+        # and why parking can't run here (None once boot_reset's probe passed).
+        self._parked: dict[str, park.Parked] = {}
+        self._last_wake: dict[str, datetime] = {}
+        self.park_unavailable: Optional[str] = "not probed"
         # Units whose ``stop()`` RAISED and were put back (see ``_stop``). The unit is
         # registered but its process may still be alive, and its state ("stopping")
         # matches none of the re-derive branches in the sweep — so the id is quarantined
@@ -188,6 +206,10 @@ class Supervisor:
         client can legitimately hold one response stream open past the idle
         window without issuing another request."""
         self._in_flight[server_id] = self._in_flight.get(server_id, 0) + 1
+        if server_id in self._parked:
+            # A request reached a parked server without the proxy's wake (a group's
+            # member call): it waits in the frozen bridge's backlog until this wakes it.
+            self.request_activation(server_id)
 
     def request_finished(self, server_id: str) -> None:
         """The matching end of ``request_started``. Restarts the idle clock: the
@@ -211,6 +233,98 @@ class Supervisor:
         self.mark_activity(server_id)  # the wake IS activity — restart the idle clock
         self.request_activation(server_id)
         return True
+
+    # --- idle mode "park" (issue #554, ADR-0006) -------------------------- #
+
+    def park_status(self, server_id: str) -> dict:
+        parked = self._parked.get(server_id)
+        return {
+            "parked": parked is not None,
+            "parked_bytes": parked.bytes if parked is not None else None,
+            "last_wake_at": self._last_wake.get(server_id),
+        }
+
+    def _parkable(self, server: Server, unit, default_mode: str) -> bool:
+        return (
+            (server.idle_mode or default_mode) == "park"
+            and self.park_unavailable is None
+            # A docker server's memory lives in a container the daemon runs, not under
+            # the bridge, so there is nothing of it to park.
+            and server.runner != "docker"
+            and unit.pid is not None
+            and server.id not in self._parked
+        )
+
+    async def _park(self, server_id: str, slug: str, unit, idle_s: int) -> bool:
+        """Park a live unit's whole tree, bridge included. False (the caller stops it
+        instead) when the park failed; the engine left the tree running or killed it."""
+        # Idle before the first await: from here on no request is routed to the bridge,
+        # and one that arrives asks for a wake instead.
+        self._idle.add(server_id)
+        await unit.hold()
+        directory = parked_dir()
+        started = time.monotonic()
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            parked = await asyncio.to_thread(park.park, [unit.pid], directory / f"{server_id}.mem")
+        except Exception as exc:
+            self._idle.discard(server_id)
+            logger.warning("server %s: could not park (%s); stopping it instead", slug, exc)
+            return False
+        self._parked[server_id] = parked
+        logger.info(
+            "server %s: idle for %ds; parked %.1f MB in %.2fs until the next request",
+            slug, idle_s, parked.bytes / 1e6, time.monotonic() - started,
+        )
+        self._write_runtime(
+            server_id, state="idle", pid=unit.pid, port=unit.port, last_error=None,
+            restart_count=getattr(unit, "restart_count", 0), last_health=None,
+            tools=unit.tools, tools_config_hash=unit.config_hash,
+        )
+        if self._in_flight.get(server_id):
+            self.request_activation(server_id)  # a request slipped in while it froze
+        return True
+
+    async def _unpark(self, server_id: str, slug: str) -> bool:
+        """Resume a parked unit in place. False when it couldn't be restored whole: the
+        engine killed the tree, and the caller cold starts the server."""
+        parked = self._parked.pop(server_id)
+        started = time.monotonic()
+        if not await asyncio.to_thread(park.wake, parked):
+            logger.warning(
+                "server %s: wake from park failed (a parked process died); starting it fresh",
+                slug,
+            )
+            return False
+        self._idle.discard(server_id)
+        self._last_wake[server_id] = utcnow()
+        self.mark_activity(server_id)
+        self.units[server_id].resume()
+        logger.info("server %s: woke from park in %.2fs", slug, time.monotonic() - started)
+        return True
+
+    def _prepare_parking(self) -> None:
+        """Boot: delete dumps a previous process left (parked state can't outlive its
+        tracer, which died with it), then check that parking works on this host."""
+        directory = parked_dir()
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+            for stale in directory.iterdir():
+                stale.unlink()
+        except OSError as exc:
+            self.park_unavailable = f"{directory} is unusable: {exc}"
+        else:
+            # Children may run as another user (MCPE_CHILD_UID): probe one the same way.
+            argv, env = child_user.wrap(
+                [sys.executable, "-c", park.PROBE_SCRIPT], {"PATH": os.environ.get("PATH", "")}
+            )
+            self.park_unavailable = park.probe(directory, argv, env)
+        if self.park_unavailable is not None:
+            logger.warning(
+                "idle mode park is unavailable here (%s); servers set to park stop instead",
+                self.park_unavailable,
+            )
 
     # --- start/stop a single unit ---------------------------------------- #
 
@@ -244,6 +358,12 @@ class Supervisor:
 
     async def _stop(self, server_id: str) -> None:
         unit = self.units.pop(server_id, None)
+        parked = self._parked.pop(server_id, None)
+        if parked is not None:
+            # A parked tree is stopped and traced: only its tracer can kill and reap it.
+            # Discarded on every stop (config change, disable, delete, restart, cache
+            # clear, shutdown), so the unit's own stop below finds it already dead.
+            await asyncio.to_thread(park.discard, parked)
         if unit is None:
             self._teardown_failed.pop(server_id, None)
             return
@@ -419,6 +539,7 @@ class Supervisor:
         with Session(get_engine()) as session:
             docker_on = runtime_settings.docker_runner(session)
             default_idle = runtime_settings.idle_timeout_s(session)
+            default_idle_mode = runtime_settings.idle_mode(session)
             servers = list(repo.list_servers(session))
             disabled_runtime_stale = {}
             for server in servers:
@@ -538,6 +659,9 @@ class Supervisor:
         for server_id in list(self._last_activity):
             if server_id not in desired_ids:
                 self._last_activity.pop(server_id, None)
+        for server_id in list(self._last_wake):
+            if server_id not in desired_ids:
+                self._last_wake.pop(server_id, None)
 
         # start / restart desired
         now = utcnow()
@@ -577,6 +701,30 @@ class Supervisor:
                 # idle_timeout_s is excluded from config_hash so no activation
                 # request accompanies that edit.
                 self._idle.discard(server_id)
+            if server_id in self._parked:
+                if unit.config_hash != server.config_hash:
+                    # The launch config changed under a parked tree, which can't serve the
+                    # new one. Drop it; an idle server stays idle and cold starts on its
+                    # next wake.
+                    tools, tools_hash = unit.tools, unit.config_hash
+                    if not await self._stop_quietly(server_id):
+                        continue
+                    unit = None
+                    if server_id in self._idle:
+                        self._write_runtime(
+                            server_id, state="idle", pid=None, port=None, last_error=None,
+                            restart_count=0, last_health=None, tools=tools,
+                            tools_config_hash=tools_hash,
+                        )
+                elif server_id not in self._idle:
+                    # Woken (a request, an operator start, idling turned off): resume
+                    # in place, or after a failed wake fall back to a cold start below.
+                    if await self._unpark(server_id, server.slug):
+                        requested_at = None
+                    elif await self._stop_quietly(server_id):
+                        unit = None
+                    else:
+                        continue
             if (
                 requested_at is None
                 and timeout > 0
@@ -592,6 +740,10 @@ class Supervisor:
             ):
                 last = self._last_activity.get(server_id)
                 if last is not None and (now - last).total_seconds() >= timeout:
+                    if self._parkable(server, unit, default_idle_mode) and await self._park(
+                        server_id, server.slug, unit, timeout
+                    ):
+                        continue
                     tools, tools_hash = unit.tools, unit.config_hash
                     # A failed quiesce must not read as "idle" — an idle server is one
                     # the proxy may wake, and waking a unit whose process never died
@@ -711,6 +863,7 @@ class Supervisor:
             # each other's containers. Runs regardless of the docker_runner setting, so a
             # container left running when the runner was turned off is still cleaned up.
             docker_ids = {s.id for s in repo.list_servers(session) if s.runner == "docker"}
+        await asyncio.to_thread(self._prepare_parking)
         if docker_ids:
             await self._reap_docker_orphans(docker_ids)
 

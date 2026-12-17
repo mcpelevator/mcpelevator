@@ -1,0 +1,295 @@
+"""Idle mode "park" in the supervisor (issue #554).
+
+The units here are stand-ins, but each wraps a real child process holding memory, so
+the sweep parks, wakes and discards real processes through the real engine.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import stat
+import subprocess
+import sys
+from datetime import timedelta
+
+import pytest
+from sqlmodel import Session
+
+from app.config import get_settings
+from app.db import get_engine, init_db, repo
+from app.db.models import utcnow
+from app.registry import service
+from app.registry import settings as runtime_settings
+from app.supervisor import park
+from app.supervisor.supervisor import Supervisor
+
+init_db()
+
+_HOLDER = (
+    "import os, sys, time; x = bytearray(os.urandom(1 << 20)) * 40;"
+    " print('ready', flush=True); time.sleep(3600)"
+)
+
+
+class _Unit:
+    """A running bridge stand-in whose pid is a real process."""
+
+    def __init__(self, server) -> None:
+        self.proc = subprocess.Popen([sys.executable, "-c", _HOLDER], stdout=subprocess.PIPE)
+        assert self.proc.stdout.readline().strip() == b"ready"
+        self.slug = server.slug
+        self.runner = server.runner
+        self.config_hash = server.config_hash
+        self.state = "running"
+        self.port = 49321
+        self.last_error = None
+        self.tools = [{"name": "cached", "description": "", "input_schema": {}}]
+        self.restart_count = 0
+        self.last_health = None
+        self.startup_status = None
+        self.health_failing = False
+
+    @property
+    def pid(self):
+        return self.proc.pid if self.proc.poll() is None else None
+
+    async def hold(self) -> None:
+        self.state = "idle"
+
+    def resume(self) -> None:
+        self.state = "running"
+
+    async def stop(self) -> None:
+        if self.proc.returncode is None:
+            self.proc.kill()
+        self.proc.wait(timeout=10)
+        self.proc.stdout.close()
+        self.state = "stopped"
+
+
+def _rss_anon_kb(pid: int) -> int:
+    with open(f"/proc/{pid}/status") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith("RssAnon:"))
+
+
+def _dump(sid: str):
+    return get_settings().data_dir / "parked" / f"{sid}.mem"
+
+
+@pytest.fixture
+def idle_server():
+    with Session(get_engine()) as session:
+        server = service.create_server(
+            session, name="Parker", runner="npx", command="npx", enabled=True,
+            idle_timeout_s=30, idle_mode="park",
+        )
+    yield server
+    with Session(get_engine()) as session:
+        if repo.get_server(session, server.id) is not None:
+            repo.delete_server(session, server.id)
+
+
+@pytest.fixture
+def sup(idle_server, monkeypatch):
+    s = Supervisor()
+    s.park_unavailable = None  # as if park.probe() passed at boot
+    unit = _Unit(idle_server)
+    s.units[idle_server.id] = unit
+    s._last_activity[idle_server.id] = utcnow() - timedelta(seconds=31)
+    s.started = []
+
+    async def fake_start(server, *, activation_started_at=None):
+        s.started.append(server.id)
+        return None
+
+    monkeypatch.setattr(s, "_try_start", fake_start)
+    yield s
+    for sid in list(s.units):
+        parked = s._parked.pop(sid, None)
+        if parked is not None:
+            park.discard(parked)
+        try:
+            s.units[sid].proc.kill()
+            s.units[sid].proc.wait(timeout=10)
+        except (ProcessLookupError, AttributeError):
+            pass
+    s.units.clear()
+
+
+async def test_idle_sweep_parks_when_mode_is_park(sup, idle_server):
+    sid = idle_server.id
+    unit = sup.units[sid]
+    await sup.reconcile_once()
+
+    assert sup.units[sid] is unit and unit.state == "idle"
+    assert sup.is_idle(sid) and sid in sup._parked
+    assert unit.proc.poll() is None
+    assert _rss_anon_kb(unit.pid) < 5_000
+    dump = _dump(sid)
+    assert stat.S_IMODE(dump.stat().st_mode) == 0o600
+    assert stat.S_IMODE(dump.parent.stat().st_mode) == 0o700
+    assert sup.park_status(sid)["parked"] is True
+    assert sup.park_status(sid)["parked_bytes"] > 30 * (1 << 20)
+    with Session(get_engine()) as session:
+        assert repo.get_runtime(session, sid).state == "idle"
+    assert sup.started == []
+
+
+async def test_idle_sweep_stops_when_mode_is_stop(sup, idle_server):
+    sid = idle_server.id
+    with Session(get_engine()) as session:
+        service.update_server(session, sid, {"idle_mode": "stop"})
+    unit = sup.units[sid]
+    await sup.reconcile_once()
+    assert sid not in sup.units and sid not in sup._parked and sup.is_idle(sid)
+    assert unit.proc.returncode is not None
+
+
+async def test_the_global_setting_decides_when_the_server_inherits(sup, idle_server):
+    sid = idle_server.id
+    with Session(get_engine()) as session:
+        service.update_server(session, sid, {"idle_mode": None})
+        runtime_settings.write(session, {"idle_mode": "park"})
+    try:
+        await sup.reconcile_once()
+        assert sid in sup._parked
+    finally:
+        with Session(get_engine()) as session:
+            runtime_settings.write(session, {"idle_mode": "stop"})
+
+
+async def test_idle_sweep_stops_when_the_probe_failed(sup, idle_server):
+    sid = idle_server.id
+    sup.park_unavailable = "Yama ptrace_scope is 3"
+    await sup.reconcile_once()
+    assert sid not in sup.units and sid not in sup._parked and sup.is_idle(sid)
+
+
+async def test_a_park_that_fails_falls_back_to_stop(sup, idle_server, monkeypatch):
+    sid = idle_server.id
+
+    def broken(roots, path):
+        raise park.ParkError("injected")
+
+    monkeypatch.setattr(park, "park", broken)
+    await sup.reconcile_once()
+    assert sid not in sup.units and sid not in sup._parked and sup.is_idle(sid)
+
+
+async def test_no_park_with_a_request_in_flight(sup, idle_server):
+    sid = idle_server.id
+    sup.request_started(sid)
+    await sup.reconcile_once()
+    assert sid not in sup._parked and sup.units[sid].state == "running"
+
+
+async def test_wake_from_park_resumes_the_same_process(sup, idle_server):
+    sid = idle_server.id
+    unit = sup.units[sid]
+    pid = unit.pid
+    await sup.reconcile_once()
+    assert sid in sup._parked
+
+    assert sup.wake(sid) is True
+    await sup.reconcile_once()
+
+    assert sup.units[sid] is unit and unit.state == "running" and unit.pid == pid
+    assert not sup.is_idle(sid) and sid not in sup._parked
+    assert sup.started == []
+    assert _rss_anon_kb(pid) > 30_000
+    assert not _dump(sid).exists()
+    status = sup.park_status(sid)
+    assert status["parked"] is False and status["last_wake_at"] is not None
+
+
+async def test_a_request_to_a_parked_server_wakes_it(sup, idle_server):
+    """Group traffic accounts the request without calling wake(); it must still wake."""
+    sid = idle_server.id
+    await sup.reconcile_once()
+    sup.request_started(sid)
+    await sup.reconcile_once()
+    assert sid not in sup._parked and sup.units[sid].state == "running"
+
+
+async def test_a_failed_wake_cold_starts(sup, idle_server):
+    sid = idle_server.id
+    unit = sup.units[sid]
+    await sup.reconcile_once()
+    os.kill(unit.pid, signal.SIGKILL)
+
+    sup.wake(sid)
+    await sup.reconcile_once()
+
+    assert sup.started == [sid]
+    assert sid not in sup._parked and unit.proc.returncode == -signal.SIGKILL
+    assert not _dump(sid).exists()
+
+
+async def test_a_config_change_discards_the_parked_tree(sup, idle_server):
+    sid = idle_server.id
+    unit = sup.units[sid]
+    await sup.reconcile_once()
+    with Session(get_engine()) as session:
+        service.update_server(session, sid, {"args": ["--changed"]})
+
+    await sup.reconcile_once()
+
+    assert sid not in sup.units and sid not in sup._parked
+    assert unit.proc.returncode == -signal.SIGKILL
+    assert not _dump(sid).exists()
+    assert sup.is_idle(sid) and sup.started == []  # still idle; the next wake cold starts
+
+
+async def test_restart_discards_the_parked_tree(sup, idle_server):
+    sid = idle_server.id
+    unit = sup.units[sid]
+    await sup.reconcile_once()
+    await sup.restart(sid)
+    assert sid not in sup._parked and unit.proc.returncode == -signal.SIGKILL
+    assert not _dump(sid).exists()
+
+
+async def test_delete_removes_the_dump(sup, idle_server):
+    sid = idle_server.id
+    unit = sup.units[sid]
+    await sup.reconcile_once()
+    assert _dump(sid).exists()
+    with Session(get_engine()) as session:
+        repo.delete_server(session, sid)
+
+    await sup.reconcile_once()
+
+    assert sid not in sup.units and sid not in sup._parked
+    assert unit.proc.returncode == -signal.SIGKILL
+    assert not _dump(sid).exists()
+
+
+async def test_boot_sweeps_stale_dumps():
+    stale = get_settings().data_dir / "parked" / "gone.mem"
+    stale.parent.mkdir(mode=0o700, exist_ok=True)
+    stale.write_bytes(b"secret")
+    s = Supervisor()
+    await s.boot_reset()
+    assert not stale.exists()
+    assert s.park_unavailable is None  # this host can park
+
+
+def test_the_probe_parks_a_child_running_as_the_child_user(monkeypatch):
+    """Under MCPE_CHILD_UID the stdio children run as another user. The supervisor (root,
+    their ancestor) must still trace them, so the boot probe tries exactly that."""
+    from app.runners import child_user
+
+    monkeypatch.setattr(child_user, "ids", lambda: (65534, 65534))
+    argvs = []
+    real = park.probe
+
+    def spy(directory, argv=None, env=None):
+        argvs.append(argv)
+        return real(directory, argv, env)
+
+    monkeypatch.setattr(park, "probe", spy)
+    s = Supervisor()
+    s._prepare_parking()
+    assert argvs[0][0] == child_user.SETPRIV and "--reuid=65534" in argvs[0]
+    assert s.park_unavailable is None

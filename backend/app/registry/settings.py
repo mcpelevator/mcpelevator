@@ -77,6 +77,10 @@ DEFAULTS: dict[str, Any] = {
     # (state "idle") and the proxy restarts it on the next request. 0 (the default)
     # disables idling, so existing installs keep today's always-running behavior.
     "idle_timeout_s": 0,
+    # What going idle does to a server whose own idle_mode is unset: "stop" ends its
+    # processes, "park" freezes them in place with their memory on disk
+    # (app.supervisor.park, ADR-0006). Park falls back to stop where it can't run.
+    "idle_mode": "stop",
     # How long per-server / per-tool usage counters are kept, in DAYS. Buckets older
     # than this are pruned hourly by the usage recorder, so counters stay bounded
     # without operator sweeps. 0 keeps them forever (the explicit opt-out); the
@@ -161,6 +165,7 @@ _PROVIDERS = {"none", "bearer", "oauth"}
 _CONTROL_PLANE_AUTH_MODES = {"auto", "always"}
 _UPSTREAM_OAUTH_CLIENT_MODES = {"auto", "cimd", "dcr"}
 _OAUTH_MEMBER_ACCESS_MODES = {"additive", "owner_only"}
+IDLE_MODES = ("stop", "park")
 _OIDC_IDENTITY_CLAIMS = {"email", "preferred_username", "sub"}
 _OIDC_BOOLS = ("oidc_enabled", "oidc_require_verified_email", "oidc_provisioning")
 GUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -364,6 +369,8 @@ def write(
             # bool is an int subclass — reject it explicitly so `true` can't store as 1.
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"invalid idle_timeout_s: {value!r} (seconds, ≥ 0)")
+        if key == "idle_mode" and value not in IDLE_MODES:
+            raise ValueError(f"invalid idle_mode: {value!r} (stop or park)")
         if key == "usage_retention_days":
             # Bounded above, not just below: the prune builds `utcnow() -
             # timedelta(days=value)`, and a value big enough to underflow datetime
@@ -542,6 +549,11 @@ def docker_runner(session: Session) -> bool:
 def idle_timeout_s(session: Session) -> int:
     """Global default idle-quiescence window in seconds (0 = idling disabled)."""
     return repo.setting_get(session, "idle_timeout_s", DEFAULTS["idle_timeout_s"])
+
+
+def idle_mode(session: Session) -> str:
+    """What going idle does by default: "stop" or "park"."""
+    return repo.setting_get(session, "idle_mode", DEFAULTS["idle_mode"])
 
 
 def usage_retention_days(session: Session) -> int:

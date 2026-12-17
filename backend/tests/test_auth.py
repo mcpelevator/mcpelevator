@@ -52,6 +52,7 @@ def test_settings_defaults_and_write(session):
         "oauth_member_access": "additive",
         "oauth_scopes": [],
         "idle_timeout_s": 0,
+        "idle_mode": "stop",
         "usage_retention_days": 30,
         "upstream_oauth_client_mode": "auto",
         "oidc_enabled": False,

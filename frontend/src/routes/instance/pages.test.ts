@@ -14,7 +14,7 @@ const settings = {
 	control_plane_auth: 'auto', default_auth_provider: 'none',
 	oauth_config_url: '', oauth_audience: '', oauth_allowed_subjects: [], oauth_scopes: [],
 	oauth_accept_bearer: false, oauth_member_access: 'additive', upstream_oauth_client_mode: 'auto',
-	docker_runner: false, control_mcp: false, idle_timeout_s: 30, usage_retention_days: 30
+	docker_runner: false, control_mcp: false, idle_timeout_s: 30, idle_mode: 'stop', usage_retention_days: 30
 };
 let component: Record<string, unknown> | undefined;
 const target = document.createElement('div');
@@ -92,10 +92,13 @@ it('saves binary and numeric runtime changes together only after Save', async ()
 	const idle = target.querySelector<HTMLInputElement>('[aria-label="Default idle shutdown in seconds"]')!;
 	idle.value = '600';
 	idle.dispatchEvent(new Event('input', { bubbles: true }));
+	const mode = target.querySelector<HTMLSelectElement>('#idle-mode-select')!;
+	mode.value = 'park';
+	mode.dispatchEvent(new Event('change', { bubbles: true }));
 	await tick();
 	expect(patches).toEqual([]);
 	button('Save changes')!.click();
-	await vi.waitFor(() => expect(patches).toEqual([{ control_mcp: true, idle_timeout_s: 600 }]));
+	await vi.waitFor(() => expect(patches).toEqual([{ control_mcp: true, idle_timeout_s: 600, idle_mode: 'park' }]));
 	await vi.waitFor(() => expect(button('Save changes')).toBeUndefined());
 });
 

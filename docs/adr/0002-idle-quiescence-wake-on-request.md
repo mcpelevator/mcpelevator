@@ -11,3 +11,7 @@ by the startup timeout), reusing ADR-0001's bounded-activation machinery for the
 wake path. Group (`/g`) traffic marks members active but does not wake them, since
 a bundle mounts only running members and remounts on the reconcile after a wake.
 Operator actions (stop, disable, delete, edit, retry) always override quiescence.
+
+Quiescence has two modes (`idle_mode`, per Server or the runtime default). `stop`,
+the default, is everything above. `park` keeps the processes, frozen, with their memory
+moved to disk, and the wake resumes them in place; ADR-0006 covers it.

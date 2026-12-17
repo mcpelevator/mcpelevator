@@ -84,6 +84,7 @@
 					attach_stderr_on_error: server.attach_stderr_on_error,
 					auth_provider: server.auth_provider,
 					idle_timeout_s: server.idle_timeout_s,
+					idle_mode: server.idle_mode,
 					start_timeout_s: server.start_timeout_s,
 					repo_build_timeout_s: server.repo_build_timeout_s,
 					health_check_tool: server.health_check_tool,

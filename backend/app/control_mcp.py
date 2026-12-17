@@ -107,7 +107,7 @@ ServerState = Literal["stopped", "starting", "running", "unhealthy", "failed", "
 # What ``list_servers(brief=True)`` keeps of each server.
 _BRIEF_SERVER_FIELDS = (
     "id", "slug", "name", "runner", "enabled", "state", "tools_count", "last_error",
-    "rss_bytes", "processes",
+    "rss_bytes", "processes", "parked",
 )
 
 # What ``get_usage`` keeps of the instance totals in its "summary" and "unused" views.
@@ -215,7 +215,8 @@ def build(app: FastAPI) -> "_Gate":
     @mcp.tool(annotations=_READ)
     async def server_health(slug: str) -> Any:
         """Health of one server by slug: its live state and readiness, plus
-        ``rss_bytes`` and ``processes``, its memory and process count (see
+        ``rss_bytes`` and ``processes``, its memory and process count, and ``parked``,
+        ``parked_bytes`` and ``last_wake_at`` for idle mode park (see
         ``list_servers``)."""
         health = await api("GET", f"/api/health/{_seg(slug)}")
         # The /api/health route is a balancer probe and stays coarse (no inventory
@@ -225,7 +226,12 @@ def build(app: FastAPI) -> "_Gate":
         if row is None:
             return health
         detail = await api("GET", f"/api/servers/{_seg(row.id)}")
-        return {**health, "rss_bytes": detail.get("rss_bytes"), "processes": detail.get("processes")}
+        return {
+            **health,
+            **{key: detail.get(key) for key in (
+                "rss_bytes", "processes", "parked", "parked_bytes", "last_wake_at",
+            )},
+        }
 
     @mcp.tool(annotations=_READ)
     async def get_settings() -> Any:
@@ -255,7 +261,11 @@ def build(app: FastAPI) -> "_Gate":
 
         idle_timeout_s is the idle default for every server that doesn't set its own,
         group members included: an idle member leaves its groups until a direct /s request
-        wakes it (list_groups shows which members that affects).
+        wakes it (list_groups shows which members that affects). idle_mode is the default
+        for what going idle does: "stop" (the default) ends the server's processes, "park"
+        freezes them in place with their memory written to disk, so the next request
+        resumes the same processes with their state instead of a cold start. Park needs
+        an x86-64 host that allows ptrace; elsewhere it stops instead.
 
         public_base_url sets the advertised origin and optional path prefix immediately.
         An empty string clears it. Saving a URL returns the gateway’s reachability check.
@@ -356,13 +366,16 @@ def build(app: FastAPI) -> "_Gate":
         """Every server visible to the caller, with id, slug, runner, enabled flag,
         live state, endpoint URLs, discovered tool names, and memory use. ``brief``
         returns only id, slug, name, runner, enabled, state, tools_count, last_error,
-        rss_bytes and processes for each, which stays small on an instance with many
-        servers or tools. ``state`` and ``enabled`` keep only the servers that match.
+        rss_bytes, processes and parked for each, which stays small on an instance with
+        many servers or tools. ``state`` and ``enabled`` keep only the servers that match.
 
         ``rss_bytes`` is the resident memory of the server's bridge and every process
         under it (its stdio child and whatever that starts), summed, and ``processes``
         how many there are; both are null while no bridge is running (stopped, idle,
-        starting, failed). Pages shared between processes count once per process, so
+        starting, failed). A parked server (idle mode park) is idle with ``parked``
+        true: its processes still exist, frozen, so ``rss_bytes`` shows what they keep
+        resident and ``parked_bytes`` the memory written to disk. ``last_wake_at`` is
+        when it last woke from a park. Pages shared between processes count once per process, so
         the sum can be more than stopping the server frees. A docker server's container
         runs under the Docker daemon, so only its ``docker run`` client is counted."""
         data = await api("GET", "/api/servers")
@@ -544,7 +557,12 @@ def build(app: FastAPI) -> "_Gate":
         ``idle_timeout_s`` (null = the global default, 0 = never idle) stops an unused
         server; on a group member that also takes it out of every group it belongs to
         until a direct /s request wakes it, since group traffic doesn't wake it. The
-        response's ``warnings`` says so when that applies."""
+        response's ``warnings`` says so when that applies. ``idle_mode`` (null = the
+        global default) picks what going idle does: "stop" ends the processes, "park"
+        freezes the whole tree with its memory written to disk and resumes the same
+        processes on the next request (falling back to stop where the host can't park,
+        or to a cold start if a wake fails). A launch-config change, restart, disable,
+        delete or cache clear discards a parked tree. Neither field restarts anything."""
         if changes.model_fields_set & _RESTARTING_FIELDS:
             _refuse_self(server_id, "change its exposure or tool policy")
         return await api(

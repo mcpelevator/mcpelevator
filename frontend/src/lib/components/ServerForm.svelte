@@ -9,6 +9,7 @@
 	import { HIDDEN_ENV } from '#lib/types.js';
 	import type {
 		GraphqlPreview,
+		IdleMode,
 		OpenapiPreview,
 		Runner,
 		ServerAuthProvider,
@@ -206,6 +207,8 @@
 				init.idle_timeout_s === null || init.idle_timeout_s === undefined
 					? ''
 					: String(init.idle_timeout_s),
+			// '' = inherit the global idle_mode (null).
+			idleMode: (init.idle_mode ?? '') as IdleMode | '',
 			// Blank = inherit MCPE_START_TIMEOUT_S / MCPE_REPO_BUILD_TIMEOUT_S (null).
 			startTimeoutText: init.start_timeout_s == null ? '' : String(init.start_timeout_s),
 			repoBuildTimeoutText:
@@ -334,6 +337,7 @@
 	// Needs serializeClientRequests: only then is a call's stderr its own (issue #227).
 	let attachStderrOnError = $state(seed.attachStderrOnError);
 	let idleTimeoutText = $state(seed.idleTimeoutText);
+	let idleMode = $state<IdleMode | ''>(seed.idleMode);
 	let startTimeoutText = $state(seed.startTimeoutText);
 	let repoBuildTimeoutText = $state(seed.repoBuildTimeoutText);
 	let healthMode = $state<HealthMode>(seed.healthMode);
@@ -358,7 +362,7 @@
 			setupScript, oauth, oauthScopes, oauthClientId, oauthClientSecret, oauthClientMode,
 			oauthRemoveSecret, cwd, repoUrl, repoRef, postCloneScript, pinMcp1, mcpHttp,
 			restOpenapi, normalizeSchemaDialect, serializeClientRequests, attachStderrOnError,
-			idleTimeoutText, startTimeoutText, repoBuildTimeoutText, healthMode, healthTool,
+			idleTimeoutText, idleMode, startTimeoutText, repoBuildTimeoutText, healthMode, healthTool,
 			healthArgsText, healthCommand, healthIntervalText, authProvider,
 			envRows.map(row => [row.key, submittedEnvValue(row), row.secret])
 		]);
@@ -901,6 +905,7 @@
 			serialize_client_requests: !isHttpUpstream && serializeClientRequests,
 			attach_stderr_on_error: !isHttpUpstream && serializeClientRequests && attachStderrOnError,
 			idle_timeout_s: idleTimeoutText.trim() === '' ? null : Number(idleTimeoutText.trim()),
+			idle_mode: idleMode === '' ? null : idleMode,
 			start_timeout_s: parseTimeout(startTimeoutText),
 			// Only a checkout has a build to time; dropping the repo drops its override.
 			repo_build_timeout_s: hasCheckout ? parseTimeout(repoBuildTimeoutText) : null,
@@ -2370,9 +2375,25 @@
 			<p class="text-xs leading-relaxed text-[var(--color-ink-dim)]">
 				Overrides the global idle setting in
 				<a href="/instance/runtime#idle-shutdown" class="text-[var(--color-ink-muted)] underline decoration-dotted underline-offset-2 transition hover:text-[var(--color-ink)]">Runtime</a>.
-				The server becomes idle after this many seconds without traffic and loses anything it
-				held in memory. The next request to its endpoint wakes it. Leave blank to inherit the
-				global value. Enter <code class="font-mono text-[var(--color-ink-muted)]">0</code> to disable idle shutdown.
+				The server becomes idle after this many seconds without traffic. The next request to its
+				endpoint wakes it. Leave blank to inherit the global value. Enter
+				<code class="font-mono text-[var(--color-ink-muted)]">0</code> to disable idle shutdown.
+			</p>
+			<label for="srv-idle-mode" class="mt-1 text-xs font-medium text-[var(--color-ink-muted)]">When idle</label>
+			<select
+				id="srv-idle-mode"
+				bind:value={idleMode}
+				aria-describedby="srv-idle-mode-help"
+				class="w-48 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface-2)] px-3 py-2 text-sm text-[var(--color-ink)] outline-none transition focus:border-[var(--color-line-strong)]"
+			>
+				<option value="">Inherit global default</option>
+				<option value="stop">Stop</option>
+				<option value="park">Park in memory</option>
+			</select>
+			<p id="srv-idle-mode-help" class="text-xs leading-relaxed text-[var(--color-ink-dim)]">
+				Stop ends the server's processes, so it loses anything it held in memory and cold starts
+				on wake. Park freezes them and moves their memory to disk, and the next request resumes
+				them where they stopped. Park needs an x86-64 host and falls back to stop where it can't run.
 			</p>
 			{#if idleDropsGroups}
 				<p

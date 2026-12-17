@@ -366,6 +366,18 @@ class ServerUnit:
         if was != "stopped":
             logger.info("server %s: stopped", self.slug)
 
+    async def hold(self) -> None:
+        """Read idle while the supervisor parks this live bridge (issue #554): no route
+        reaches it and no health check pokes it. The state flips first, before any
+        await, so a request can't pick the endpoint once the park has begun."""
+        self._set_state("idle")
+        await self._cancel_health_check()
+
+    def resume(self) -> None:
+        """Back to running after a wake from park, the same processes as before."""
+        self._health_last_at = asyncio.get_running_loop().time()
+        self._set_state("running")
+
     async def _run_activation(self, max_attempts: int) -> None:
         last_failure = "startup failed"
         try:
