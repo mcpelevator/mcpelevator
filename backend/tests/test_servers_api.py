@@ -739,6 +739,40 @@ def test_restart_refuses_when_a_disable_lands_during_teardown(monkeypatch):
             c.delete(f"/api/servers/{server_id}", headers=LOOPBACK)
 
 
+def test_delete_revokes_the_servers_scoped_tokens():
+    """A server-scoped token authorizes only that server, so it is dead weight once the
+    server is gone: the delete must revoke it (as a group delete revokes its group's
+    tokens), or it lingers in the token list as a credential for nothing. Tokens scoped
+    to another server, or to ``all``, are untouched."""
+    with TestClient(app) as c:
+        doomed = c.post(
+            "/api/servers",
+            json={"name": "Doomed", "runner": "command", "command": "/bin/true"},
+            headers=LOOPBACK,
+        ).json()["id"]
+        kept = c.post(
+            "/api/servers",
+            json={"name": "Kept", "runner": "command", "command": "/bin/true"},
+            headers=LOOPBACK,
+        ).json()["id"]
+        try:
+            minted = {}
+            for name, scope in (("doomed", doomed), ("kept", kept), ("everything", "all")):
+                r = c.post("/api/tokens", json={"name": name, "scope": scope}, headers=LOOPBACK)
+                assert r.status_code == 201, r.text
+                minted[name] = r.json()["id"]
+
+            assert c.delete(f"/api/servers/{doomed}", headers=LOOPBACK).status_code == 204
+
+            listed = {t["id"] for t in c.get("/api/tokens", headers=LOOPBACK).json()}
+            assert minted["doomed"] not in listed
+            assert {minted["kept"], minted["everything"]} <= listed
+        finally:
+            c.delete(f"/api/servers/{kept}", headers=LOOPBACK)
+            for token_id in minted.values():
+                c.delete(f"/api/tokens/{token_id}", headers=LOOPBACK)
+
+
 def test_delete_stops_a_server_relaunched_during_the_delete(monkeypatch):
     """The delete's stop runs while the row still exists, so a reconcile pass can consume
     a queued activation (an operator restart) in the gap and relaunch the server before
