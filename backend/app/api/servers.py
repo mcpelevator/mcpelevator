@@ -1159,10 +1159,10 @@ async def disconnect_oauth(
     # STOP the bridge before clearing: a running bridge may have an in-flight refresh whose
     # set_tokens() would otherwise recreate the file after clear(), and the nudge would then
     # restart the server with fresh credentials despite the UI reporting it disconnected.
-    # Unconditional — sup.stop is idempotent, and gating on ``enabled`` would miss a bridge
-    # still winding down from a just-toggled row.
-    await sup.stop(server_id)
-
+    # Unconditional. The stop is idempotent, and gating on ``enabled`` would miss a bridge
+    # still winding down from a just-toggled row. The clear runs while the server is held
+    # stopped, so no sweep can start a bridge on the old tokens meanwhile (issue #564: a
+    # queued activation no longer bounces a bridge that is already up).
     def _clear_if_still_visible() -> bool:
         """Re-validate ownership AFTER the awaited stop, under the config write lock:
         transfer intentionally preserves the stored upstream credential, so an owner
@@ -1177,8 +1177,14 @@ async def disconnect_oauth(
             ServerTokenStorage(server_id).clear()
             return True
 
-    if not await run_in_threadpool(_clear_if_still_visible):
-        sup.nudge()  # bring the stopped bridge back — its credentials are untouched
+    cleared = False
+
+    async def _clear() -> None:
+        nonlocal cleared
+        cleared = await run_in_threadpool(_clear_if_still_visible)
+
+    await sup.stop(server_id, while_stopped=_clear)
+    if not cleared:  # the reconciler brings the bridge back; its credentials are untouched
         raise HTTPException(status_code=404, detail="server not found")
     # Rebuild the response from a row re-read AND re-authorized after the awaited
     # work: the detail body carries command/env/OAuth config, and a transfer
