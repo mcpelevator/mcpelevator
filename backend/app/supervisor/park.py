@@ -546,6 +546,10 @@ def probe(dump_dir: os.PathLike | str, argv: Optional[Sequence[str]] = None, env
             try:
                 parked = park([child.pid], path)
             except (ParkError, OSError) as exc:
+                if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+                    # Root can't trace another user's process without CAP_SYS_PTRACE.
+                    return ("the kernel refused to trace the test process. If servers run as "
+                            "another user (MCPE_CHILD_UID), give the container --cap-add=SYS_PTRACE")
                 return f"a test park failed: {exc}"
             if not wake(parked):
                 return "a test wake failed"

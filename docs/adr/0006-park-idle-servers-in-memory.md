@@ -57,7 +57,10 @@ thread-based asyncio child watcher, so the probe also requires the pidfd watcher
   and the pidfd watcher, then parks and wakes a throwaway child three times (run as the
   child user under `MCPE_CHILD_UID`). The child holds known bytes and a thread, and it
   must answer with the same digest after every wake, so a host where a park kills or
-  corrupts a process never parks.
+  corrupts a process never parks. Under `MCPE_CHILD_UID` the control plane runs as root
+  and its children as another user, so tracing them needs `CAP_SYS_PTRACE`, which
+  Docker leaves out by default. Without it the probe's seize is refused and its reason
+  names `--cap-add=SYS_PTRACE`.
 - A docker Server always stops. Its memory lives in a container under the Docker
   daemon, not under the bridge.
 - A park fails at any step: the engine writes back whatever it dropped, restores
