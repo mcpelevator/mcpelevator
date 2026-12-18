@@ -99,8 +99,9 @@ def set_owner(session: Session, server_id: str, owner_id: Optional[str]) -> None
 def delete_server(session: Session, server_id: str) -> bool:
     """Remove a server and everything keyed to it. `False` if it was already gone.
 
-    Deletes the observed-runtime row and the usage rows explicitly: neither
-    cascades on its own (SQLite foreign keys are off by default). Dropping the
+    Deletes the observed-runtime row, the usage rows and the tokens scoped to
+    the server explicitly: none of them cascades on its own (SQLite foreign keys
+    are off by default, and a token's scope is a plain string). Dropping the
     stored counters is only half of it — the caller must also clear the
     recorder's in-memory batch (`usage.forget`), or the next flush writes the
     interval's counts back as rows no server owns."""
@@ -114,6 +115,12 @@ def delete_server(session: Session, server_id: str) -> bool:
     # so drop them with their server — a deleted server's counters must not
     # outlive it as unreachable rows.
     session.execute(delete(UsageBucket).where(UsageBucket.server_id == server_id))
+    # A server-scoped token authorizes this server and nothing else, so it goes with
+    # it, in the same commit (as a group delete revokes its ``group:<name>`` tokens).
+    # The API deletes under the config write lock, which token minting also takes
+    # before checking the server exists, so no token can be minted in between.
+    if session.execute(delete(Token).where(Token.scope == server_id)).rowcount:
+        record_change(session, "tokens_revoked")
     record_transition(session, server_id, runtime.state if runtime else "stopped", "deleted", utcnow())
     session.delete(server)
     session.commit()
