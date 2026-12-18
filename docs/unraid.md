@@ -199,6 +199,42 @@ checkouts and plugin workspaces to that user. A plugin workspace you add by hand
 on the next restart, or run `chown -R 99:100` on it. Setup scripts can no longer `apt-get install`; put those packages in
 `MCPE_APT_PACKAGES`. Remove the two variables to go back to root.
 
+## Parking idle servers in memory (opt-in)
+
+By default an idle server is stopped, and its next request starts it again from scratch.
+With parking, mcpelevator freezes an idle server in place instead. Its memory goes to a
+file in appdata and the RAM is freed. The next request brings the same processes back,
+usually in well under a second, with everything they kept in memory. Unraid's x86-64 kernel
+supports this.
+
+1. Give servers an idle timeout: **Instance → Runtime → Idle shutdown** for all servers,
+   or per server in its form. At `0`, servers never go idle, so nothing parks.
+2. Set **Instance → Runtime → Idle mode** to **Park in memory** and save. A server can
+   also choose its own mode in its form.
+3. If you set `MCPE_CHILD_UID` (previous section), edit the container, switch to
+   **Advanced View**, add `--cap-add=SYS_PTRACE` to **Extra Parameters** and apply.
+   mcpelevator runs as root and can't trace a server running as `nobody` without that
+   capability, so those servers would stop instead of parking. The servers themselves
+   still start with no capabilities and `no_new_privs`. Without `MCPE_CHILD_UID` you
+   don't need it.
+
+To check it works, wait for a server's idle timeout, then look in
+`/mnt/user/appdata/mcpelevator/parked/`: each parked server has a `<id>.mem` file. The
+control MCP's `server_health` and `list_servers` also report `parked`. The web UI's
+**parked · wakes on the next request** label appears for any idle server, so it doesn't
+tell you which mode was used. If parking can't work, the container log says why, once,
+the first time a server would park (`idle mode park is unavailable here (...)`), and
+servers stop as before.
+
+Good to know:
+
+- A parked server takes about its memory size in appdata (for example 80–300 MB for
+  common Node servers), so keep appdata on a fast pool.
+- The file holds the server's secrets in plain form while it exists, readable only by
+  root. It's deleted when the server wakes.
+- Parked servers don't survive a container restart or update. They start fresh next time.
+- After a long park, a server's upstream connection may need to reconnect.
+
 ## Updating
 
 The current Community Applications template uses `ghcr.io/mcpelevator/mcpelevator:latest`.

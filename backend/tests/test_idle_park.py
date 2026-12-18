@@ -335,3 +335,22 @@ def test_the_probe_parks_a_child_running_as_the_child_user(monkeypatch):
         assert s.park_unavailable is None
     else:
         assert s.park_unavailable is not None
+
+
+def test_a_refused_trace_names_the_missing_capability(monkeypatch, tmp_path):
+    """Inside Docker, root can't trace a child running as another user (MCPE_CHILD_UID)
+    without CAP_SYS_PTRACE. The probe says how to fix that instead of a raw errno."""
+    import asyncio.unix_events
+
+    monkeypatch.setattr(park.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(asyncio.unix_events, "can_use_pidfd", lambda: True, raising=False)
+
+    def refused(roots, path):
+        try:
+            raise PermissionError(1, "Operation not permitted")
+        except PermissionError as exc:
+            raise park.ParkError(f"park failed: {exc}") from exc
+
+    monkeypatch.setattr(park, "park", refused)
+    reason = park.probe(tmp_path)
+    assert "--cap-add=SYS_PTRACE" in reason and "MCPE_CHILD_UID" in reason

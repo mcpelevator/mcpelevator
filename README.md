@@ -422,11 +422,14 @@ and the kernel drops those pages, so the server holds almost no RAM. The next re
 writes the pages back and resumes the same processes, so whatever the server kept in
 memory survives and there is no cold start. It needs no extra privileges: mcpelevator
 traces its own child processes with ptrace, which Docker's default profile allows. The
+exception is `MCPE_CHILD_UID`: root can't trace another user's processes without the
+`SYS_PTRACE` capability, so add `--cap-add=SYS_PTRACE` (Compose: `cap_add: [SYS_PTRACE]`)
+or those servers stop instead. The servers themselves still get no capabilities. The
 server API, `list_servers` and `server_health` show `parked`, the dump size and the last wake time.
 Limits: x86-64 only, shared memory stays resident, timers fire late after a long park
 (an upstream connection may need to reconnect), and the dump holds the server's
 secrets in plain form while it exists. A host that can't park (another architecture,
-Yama `ptrace_scope` 2 or 3, or a test park that doesn't leave its process intact) stops
+Yama `ptrace_scope` 2 or 3, a refused trace, or a test park that doesn't leave its process intact) stops
 the server instead and logs why the first time a server would park. A wake that
 fails cold starts the server, and an edit to the launch config, a restart, a cache clear,
 disable or delete throws the parked state away. Parked state never survives a restart
