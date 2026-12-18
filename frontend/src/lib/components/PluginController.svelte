@@ -51,11 +51,18 @@
 		stage = value === 'status' ? 'status' : 'setup';
 		if (progressive && canDiscover && revision && !busy && stage === 'setup' && !discoveryMessage) void operate('options');
 	}
+	// The acknowledgement belongs to the review shown in the dialog. A newer review
+	// clears it, and approval always sends the fingerprint the administrator saw.
+	let acknowledged = $state('');
 	function approve() {
 		if (!panel?.exposure?.length) return void operate('approve');
 		understood = false;
+		acknowledged = panel.review ?? '';
 		confirming = true;
 	}
+	$effect(() => {
+		if (confirming && panel?.review !== acknowledged) { understood = false; acknowledged = panel?.review ?? ''; }
+	});
 	$effect(() => {
 		if (confirming && dialogEl && !dialogEl.open) dialogEl.showModal();
 	});
@@ -149,7 +156,8 @@
 				// Load choices straight away; a first setup without a draft creates one first.
 				const auto = progressive && canDiscover && (stage === 'setup' || new URLSearchParams(window.location.search).get('integration') === id);
 				if (auto) stage = 'setup';
-				action = auto ? 'options' : '';
+				// Forms without dependent fields load their choices with a plain discover.
+				action = auto ? 'options' : !progressive && revision && stage === 'setup' ? 'discover' : '';
 			}
 			if (!action) {
 				// Nothing more to do.
@@ -180,7 +188,7 @@
 			} else {
 				panel = await request<Panel>(base+'/'+action, {method:'POST', headers:{'Content-Type':'application/json'},
 					body:JSON.stringify(action !== 'approve' ? {} : panel?.exposure?.length
-						? {approval:panel.review, acknowledge:understood} : {approval:panel?.review})});
+						? {approval:acknowledged, acknowledge:understood} : {approval:panel?.review})});
 			}
 		} catch (e) {
 			error = errorMessage(e);
@@ -322,6 +330,9 @@
 					{#if discoveryMessage}
 						<p role="status" class="text-sm text-[var(--color-ink-muted)]">{discoveryMessage}
 							<button class="link ml-1" disabled={busy} onclick={() => operate('options')}>Refresh lists</button></p>
+					{/if}
+					{#if !progressive && panel.revision && panel.form.fields.some(f => f.kind === 'text')}
+						<button class="link self-start" disabled={busy} onclick={() => operate('discover')}>Refresh lists</button>
 					{/if}
 					{#if panel.form.oauth}
 						<details class="rounded-[var(--radius-lg)] border border-[var(--color-line)]" open={panel.oauthConnected || undefined}>

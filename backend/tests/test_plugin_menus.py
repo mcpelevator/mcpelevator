@@ -20,6 +20,13 @@ def test_controller_package_accepts_menu_entries():
     assert len(Package.model_validate(package(FORM, NAV, SYNC)).contributes) == 3
 
 
+def test_menu_ids_stay_out_of_namespace_wide_contribution_ids():
+    from app.plugins.blueprints import Installed
+    pkg = Package.model_validate(package(FORM, {**NAV, "id": FORM["id"]}, SYNC))
+    ids = Installed(package=pkg, digest="0" * 64).contribution_ids
+    assert ids == [f"{pkg.id}/{FORM['id']}"]
+
+
 @pytest.mark.parametrize("contributes", [
     [NAV],  # no controller
     [NAV, FORM],  # controller must come first

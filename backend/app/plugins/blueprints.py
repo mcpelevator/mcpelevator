@@ -330,7 +330,8 @@ class Installed:
         return [
             f"{self.package.id}/{entry.id}"
             for entry in self.package.contributes
-            if not isinstance(entry, SkillPack)
+            # Menu entries are scoped to their package, not namespace-wide.
+            if not isinstance(entry, SkillPack | Menu)
         ] + [
             descriptor.contract for descriptor in getattr(self.package, "contracts", ())
         ]

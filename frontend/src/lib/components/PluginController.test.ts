@@ -189,6 +189,51 @@ it('requires an explicit acknowledgement before removing provider sign-in', asyn
 	} finally { await unmount(instance); target.remove(); }
 });
 
+it('clears the acknowledgement when a newer review arrives while confirming', async () => {
+	vi.useFakeTimers({toFake:['setInterval']});
+	const panel = {
+		form: {title:'Cloudflare', fields:[], modes:{bypass:'Native bearer outside Access'}},
+		registry:{alpha:{name:'Alpha',path:'/s/alpha/mcp'}}, hostname:'mcp.example.test', revision:'r1',
+		status:'review', message:'Exempt', review:'b'.repeat(64), exposure:['/s/alpha/mcp']
+	};
+	api.request.mockReset().mockResolvedValue(panel);
+	const target = document.createElement('div');
+	document.body.append(target);
+	const instance = mount(PluginController, {target, props:{id:'org.example/cloudflare'}});
+	try {
+		click(target, 'Manage integration');
+		await vi.waitFor(() => expect(target.textContent).toContain('Exempt'));
+		click(target, 'Approve reviewed change');
+		const box = target.querySelector<HTMLInputElement>('dialog input[type=checkbox]')!;
+		box.click();
+		flushSync();
+		api.request.mockResolvedValue({...panel, review:'c'.repeat(64), exposure:['/s/alpha/mcp', '/s/beta/mcp']});
+		vi.advanceTimersByTime(5000);
+		await vi.waitFor(() => expect(box.checked).toBe(false));
+		box.click();
+		flushSync();
+		click(target, 'Approve and remove sign-in');
+		await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith('/settings/plugins/org.example/cloudflare/controller/approve',
+			expect.objectContaining({body:JSON.stringify({approval:'c'.repeat(64), acknowledge:true})})));
+	} finally { vi.useRealTimers(); await unmount(instance); target.remove(); }
+});
+
+it('loads choices on open for forms without dependent fields', async () => {
+	const panel = {
+		form: {title:'Plain', fields:[{key:'site', kind:'text', stage:'connection', label:'Site'}], modes:{token:'Token'}},
+		registry:{}, hostname:'', revision:'r1', status:'pending', message:''
+	};
+	api.request.mockReset().mockResolvedValue(panel);
+	const target = document.createElement('div');
+	const instance = mount(PluginController, {target, props:{id:'org.example/plain'}});
+	try {
+		click(target, 'Manage integration');
+		await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith('/settings/plugins/org.example/plain/controller/discover',
+			expect.objectContaining({method:'POST'})));
+		expect(target.textContent).toContain('Refresh lists');
+	} finally { await unmount(instance); }
+});
+
 it('prefills declared defaults and suggests a hostname under the only zone', async () => {
 	const panel = {
 		form: {title:'Cloudflare', modes:{bearer:'Native bearer'}, hostnameOptionsFrom:'zone', fields:[
