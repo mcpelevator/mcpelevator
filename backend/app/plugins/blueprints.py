@@ -186,6 +186,25 @@ class DashboardCommand(WireModel):
     operation: Literal["publication.resources"]
 
 
+class Menu(WireModel):
+    """A host-rendered menu entry for a controller package. Actions are fixed by the host."""
+
+    point: Literal["ui.menu@1"]
+    id: Name
+    menu: Literal["navigation", "server.actions", "palette"]
+    label: str = Field(min_length=1, max_length=60)
+    order: int = Field(default=0, ge=-1000, le=1000)
+    open: Literal["connection", "policy", "targets", "status"] | None = None
+    run: Literal["sync", "preview"] | None = None
+    href: str | None = Field(default=None, pattern=r"^https://[a-zA-Z0-9.-]+(?:/[^\s]*)?$", max_length=512)
+
+    @model_validator(mode="after")
+    def one_action(self):
+        if sum(v is not None for v in (self.open, self.run, self.href)) != 1:
+            raise ValueError("A menu entry takes exactly one of open, run or href")
+        return self
+
+
 class TextControl(WireModel):
     type: Literal["text"]
     field: Literal["query"]
@@ -258,18 +277,24 @@ class Package(WireModel):
         | DashboardCommand
         | DashboardSlot
         | Controller
+        | Menu
     ] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode="after")
     def requires_executable_worker(self):
         if any(isinstance(entry, Controller) for entry in self.contributes):
-            if (len(self.contributes) != 1 or not self.worker or self.requires or self.contracts
+            menus = self.contributes[1:]
+            if (not isinstance(self.contributes[0], Controller) or len(menus) > 12
+                    or not all(isinstance(m, Menu) for m in menus)
+                    or len({m.id for m in menus}) != len(menus) or not self.worker or self.requires or self.contracts
                     or len(set(self.requests)) != len(self.requests)
                     or not GRANTS <= set(self.requests) <= GRANTS | {"principals.match", "credentials.bind", "credentials.oauth"}
                     or (bool(self.contributes[0].oauth) != ("credentials.oauth" in self.requests))
                     or (any(f.kind == "secret" for f in self.contributes[0].fields) and
                         "credentials.bind" not in self.requests)):
                 raise ValueError("Controllers require their own worker package and exact grants")
+        elif any(isinstance(entry, Menu) for entry in self.contributes):
+            raise ValueError("Menu entries require a controller in the same package")
         if not self.contributes and not self.contracts:
             raise ValueError("Declare a contract or a contribution")
         if self.worker is None and any(

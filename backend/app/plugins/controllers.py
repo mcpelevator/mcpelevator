@@ -38,6 +38,22 @@ def installed(session, identity):
     return item, item.package.contributes[0]
 
 
+def menus(session):
+    """Menu entries of enabled controller packages, with each controller's status for badges."""
+    if get_settings().plugin_recovery:
+        return []
+    entries = []
+    for item in packages(session=session):
+        contributes = item.package.contributes
+        if not contributes or not isinstance(contributes[0], Controller) or not item.review(session)["enabled"]:
+            continue
+        status = read(session, item.id).get("status", "")
+        for entry in contributes[1:]:
+            entries.append({"plugin": item.id, "title": contributes[0].title, "status": status,
+                            **entry.model_dump(exclude={"point"}, exclude_none=True)})
+    return sorted(entries, key=lambda e: (e["menu"], e["order"], e["plugin"], e["id"]))
+
+
 def registry_view(session):
     generations = repo.setting_get(session, "group.generations", {})
     rows = session.exec(select(Server.id, Server.name, Server.slug, Server.created_at,

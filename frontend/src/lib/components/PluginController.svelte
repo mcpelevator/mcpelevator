@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { connectAccount, callbackPath } from '#lib/pluginOAuth.js';
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
+	import { page } from '$app/state';
+	import { CONTROLLER_STATUS, noteStatus } from '#lib/pluginMenus.svelte.js';
 	import { request, errorMessage } from '#lib/api.js';
 
 	let { id }: { id: string } = $props();
@@ -47,16 +49,7 @@
 		['status', 'Synchronization']
 	] : []);
 	const nextStage = $derived(stages[stages.findIndex(([value]) => value === stage) + 1]);
-	const STATUS: Record<string, [string, string]> = {
-		ready: ['Ready', 'var(--color-state-running)'],
-		progress: ['Working', 'var(--color-state-starting)'],
-		discovered: ['Discovered', 'var(--color-state-starting)'],
-		pending: ['Pending', 'var(--color-state-starting)'],
-		review: ['Needs review', 'var(--color-state-idle)'],
-		retry: ['Retrying', 'var(--color-state-unhealthy)'],
-		blocked: ['Blocked', 'var(--color-state-failed)']
-	};
-	const status = $derived(STATUS[panel?.status ?? ''] ?? [panel?.status ?? '', 'var(--color-ink-dim)']);
+	const status = $derived(CONTROLLER_STATUS[panel?.status ?? ''] ?? [panel?.status ?? '', 'var(--color-ink-dim)']);
 	const exposed = $derived((panel?.exposure ?? []).map(path => 'https://' + (panel?.hostname ?? '') + path));
 	const when = (seconds?: number) => seconds ? new Date(seconds * 1000).toLocaleString() : '';
 
@@ -186,9 +179,26 @@
 		try { await navigator.clipboard.writeText(JSON.stringify(value, null, 2)); copied = name; }
 		catch { error = 'Select and copy the configuration shown below.'; }
 	}
-	onMount(() => {
-		if (new URLSearchParams(window.location.search).get('integration') === id) void operate('open');
+	// A menu link (?integration=<id>&stage=<tab>&target=<server>) opens this panel, also on
+	// a same-page navigation, at that tab with that server's row focused.
+	let focusTarget = $state('');
+	let root = $state<HTMLElement>();
+	$effect(() => {
+		const params = page.url.searchParams;
+		if (params.get('integration') !== id) return;
+		const wanted = params.get('stage') ?? '', target = params.get('target') ?? '';
+		untrack(async () => {
+			if (!panel) await operate('open');
+			if (!panel) return;
+			if (stages.some(([value]) => value === wanted)) go(wanted);
+			focusTarget = target;
+			await tick();
+			const row = target && document.getElementById('mode-' + id + '-' + target);
+			if (row) row.focus();
+			else root?.scrollIntoView?.({block: 'start'});
+		});
 	});
+	$effect(() => { if (panel) noteStatus(id, panel.status); });
 	onDestroy(() => { latest++; clearInterval(timer); });
 </script>
 
@@ -200,7 +210,7 @@
 {#if !panel}
 	<button class="btn-quiet" disabled={busy} onclick={() => operate('open')}>Manage integration</button>
 {:else}
-	<section class="mt-3 overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-line)] bg-[var(--color-surface)]" aria-label={panel.form.title}>
+	<section bind:this={root} class="mt-3 overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-line)] bg-[var(--color-surface)]" aria-label={panel.form.title}>
 		<header class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 border-b border-[var(--color-line)] px-4 py-3">
 			<div class="min-w-0 flex-[1_1_16rem] space-y-1 break-words">
 				<h4 class="text-sm font-semibold">{panel.form.title}</h4>
@@ -302,7 +312,7 @@
 				<legend class="mb-2 text-xs text-[var(--color-ink-dim)]">Choose how each server or group is published. Private keeps it off the public hostname.</legend>
 				<ul class="divide-y divide-[var(--color-line)] rounded-[var(--radius-lg)] border border-[var(--color-line)]">
 					{#each Object.entries(panel.registry) as [key,target]}
-						<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+						<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2" class:focused={key === focusTarget}>
 							<label for={'mode-'+id+'-'+key} class="min-w-0">
 								<span class="block text-sm font-medium">{target.name}</span>
 								<span class="block truncate font-mono text-xs text-[var(--color-ink-dim)]">{target.path}</span>
@@ -427,5 +437,6 @@
 		background: color-mix(in oklab, var(--tone) 12%, transparent);
 	}
 	.dot { width: 0.375rem; height: 0.375rem; border-radius: 9999px; background: var(--tone); }
+	.focused { background: color-mix(in oklab, var(--color-accent) 9%, var(--color-surface)); }
 	.tone-box { background: color-mix(in oklab, var(--tone) 8%, var(--color-surface)); }
 </style>

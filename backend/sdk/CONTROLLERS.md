@@ -92,6 +92,20 @@ Return the affected paths in `exposure` on the `review` outcome that proposes th
 
 The dashboard lists the full public URLs and asks the administrator to confirm that the provider's sign-in no longer applies. The approval request must carry `"acknowledge": true`, or the host refuses it with 409. Workers need no new adapter, because `exposure` is an ordinary outcome field.
 
+## Menu entries
+
+A controller package can add entries to the dashboard's menus with `ui.menu@1` contributions placed after the controller. A package can declare up to 12, each with a unique `id`. The host renders every entry and owns every action, so a plugin never ships dashboard code.
+
+| Field | Meaning |
+| --- | --- |
+| `menu` | `navigation` adds a link to the sidebar's Instance section, with a badge while the controller needs review, is blocked or is retrying. `server.actions` adds an item to each server's **More** menu. `palette` adds a command palette entry. |
+| `label` | Up to 60 characters. Sorted by `order` (default 0). |
+| `open` | Opens the package's integration panel at `connection`, `policy`, `targets` or `status`. From a server's menu, `targets` also focuses that server's row. |
+| `run` | Runs `sync` or `preview`, the same as the panel's buttons. Approving a review still happens in the panel. |
+| `href` | Opens an `https://` page in a new tab, such as the provider's own console. |
+
+Each entry takes exactly one of `open`, `run` or `href`. Menus are listed only to administrators, only while the package is approved and enabled, and never in plugin recovery mode. Hosts without this point reject the package, so raise the plugin's minimum host when you add menus.
+
 ## OAuth credential bindings, version 1
 
 An independent package can add `oauth` to its controller declaration, add a matching secret form field, and request both credential grants. This example connects an inventory API. Its existing worker reads `credentials["inventoryToken"]` for either connection method.

@@ -164,6 +164,26 @@ export interface DashboardCommandContribution {
   operation: 'publication.resources';
 }
 
+/**
+ * A host-rendered menu entry. Allowed only after the controller in a controller package,
+ * at most 12 per package. Give exactly one of open, run or href.
+ */
+export type MenuContribution = {
+  point: 'ui.menu@1';
+  id: string;
+  /** navigation: the sidebar's Instance section. server.actions: each server's More menu. palette: the command palette. */
+  menu: 'navigation' | 'server.actions' | 'palette';
+  label: string;
+  order?: number;
+} & (
+  /** Open this package's integration panel at a tab. From server.actions, the server's row is focused. */
+  | {open: 'connection' | 'policy' | 'targets' | 'status'}
+  /** Run a controller action, as the panel's buttons do. */
+  | {run: 'sync' | 'preview'}
+  /** Open an https page in a new tab. */
+  | {href: `https://${string}`}
+);
+
 /** Optional manifest declaration. Requires credentials.oauth and credentials.bind. */
 export interface ControllerOAuthBinding {
   version: 1;
