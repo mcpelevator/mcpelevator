@@ -6,7 +6,7 @@
 	import { request, errorMessage } from '#lib/api.js';
 
 	let { id }: { id: string } = $props();
-	type Field = { key: string; kind: 'text' | 'lines' | 'secret'; stage: string; label: string; hint: string; dependsOn?: string };
+	type Field = { key: string; kind: 'text' | 'lines' | 'secret'; stage: string; label: string; hint: string; dependsOn?: string; default?: string; advanced?: boolean };
 	type Panel = {
 		form: { title: string; fields: Field[]; hostnameOptionsFrom?: string; modes: Record<string, string>; oauth?: {label: string; scopes: string[]; optionalScopes: string[]} };
 		oauthConnected?: boolean;
@@ -29,7 +29,7 @@
 	let targets = $state<Record<string,string>>({});
 	let credentials = $state<Record<string,string>>({});
 	let busy = $state(false);
-	let stage = $state('connection');
+	let stage = $state('setup');
 	let error = $state('');
 	let issued = $state('');
 	let revision = $state('');
@@ -42,20 +42,14 @@
 	let dialogEl = $state<HTMLDialogElement>();
 	let timer: ReturnType<typeof setInterval> | undefined;
 	const base = $derived('/settings/plugins/' + id + '/controller');
-	const stages = $derived(panel ? [
-		['connection', 'Connection'],
-		...(panel.form.fields.some(f => f.stage === 'policy') ? [['policy', 'Identity policy']] : []),
-		...(Object.keys(panel.form.modes).length ? [['targets', 'Endpoints']] : []),
-		['status', 'Synchronization']
-	] : []);
-	const nextStage = $derived(stages[stages.findIndex(([value]) => value === stage) + 1]);
+	const stages = [['setup', 'Setup'], ['status', 'Status']];
 	const status = $derived(CONTROLLER_STATUS[panel?.status ?? ''] ?? [panel?.status ?? '', 'var(--color-ink-dim)']);
 	const exposed = $derived((panel?.exposure ?? []).map(path => 'https://' + (panel?.hostname ?? '') + path));
 	const when = (seconds?: number) => seconds ? new Date(seconds * 1000).toLocaleString() : '';
 
 	function go(value: string) {
-		stage = value;
-		if (progressive && canDiscover && revision && !busy && ['policy','connection'].includes(value) && !discoveryMessage) void operate('options');
+		stage = value === 'status' ? 'status' : 'setup';
+		if (progressive && canDiscover && revision && !busy && stage === 'setup' && !discoveryMessage) void operate('options');
 	}
 	function approve() {
 		if (!panel?.exposure?.length) return void operate('approve');
@@ -87,12 +81,14 @@
 		if (ticket !== latest) return;
 		if (!panel || reset) {
 			hostname = current.hostname ?? '';
-			stage = current.hostname ? 'status' : 'connection';
+			stage = current.hostname ? 'status' : 'setup';
 			options = {};
 			manual = {};
 			discoveryMessage = '';
 			revision = current.revision ?? '';
 			config = formConfig(current.form, current.config);
+			for (const field of current.form.fields)
+				if (field.default && field.kind !== 'secret' && !Object.hasOwn(current.config ?? {}, field.key)) config[field.key] = field.default;
 			targets = currentTargets(current, current.targets);
 			credentials = {};
 			conflict = false;
@@ -100,15 +96,29 @@
 		panel = current;
 	}
 
+	// Loads choices, selects any field with exactly one, and loads again while that
+	// selection is a parent, so a single-account setup needs no picking at all.
 	async function discover() {
-		if (!panel) return;
-		options = {};
-		discoveryMessage = '';
-		const result = await request<{choices: Options; message: string}>(
-			base+'/discovery/options', {method:'POST', headers:{'Content-Type':'application/json'},
-			body:JSON.stringify({revision, config:formConfig(panel.form, config)})});
-		options = result.choices;
-		discoveryMessage = result.message;
+		for (let round = 0; panel && round < 6; round++) {
+			const form: Panel['form'] = panel.form;
+			options = {};
+			discoveryMessage = '';
+			const result = await request<{choices: Options; message: string}>(
+				base+'/discovery/options', {method:'POST', headers:{'Content-Type':'application/json'},
+				body:JSON.stringify({revision, config:formConfig(form, config)})});
+			options = result.choices;
+			discoveryMessage = result.message;
+			let parent = false;
+			for (const field of form.fields) {
+				const only = Object.keys(options[field.key] ?? {});
+				if (field.kind !== 'text' || config[field.key] || (field.dependsOn && !config[field.dependsOn]) || only.length !== 1) continue;
+				config[field.key] = only[0];
+				parent ||= form.hostnameOptionsFrom === field.key || form.fields.some(f => f.dependsOn === field.key);
+			}
+			const zone = form.hostnameOptionsFrom && options[form.hostnameOptionsFrom]?.[config[form.hostnameOptionsFrom]];
+			if (!panel.hostname && !hostname && zone && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(zone)) hostname = 'mcp.' + zone.toLowerCase();
+			if (!parent) return;
+		}
 	}
 
 	function choose(field: Field, value: string) {
@@ -135,11 +145,14 @@
 		try {
 			if (action === 'open') {
 				await refresh();
-				if (progressive && canDiscover && revision && (stage === 'connection' || new URLSearchParams(window.location.search).get('integration') === id)) {
-					stage = 'connection';
-					await discover();
-				}
 				timer ??= setInterval(() => { if (!busy) void refresh().catch(e => error = errorMessage(e)); }, 5000);
+				// Load choices straight away; a first setup without a draft creates one first.
+				const auto = progressive && canDiscover && (stage === 'setup' || new URLSearchParams(window.location.search).get('integration') === id);
+				if (auto) stage = 'setup';
+				action = auto ? 'options' : '';
+			}
+			if (!action) {
+				// Nothing more to do.
 			} else if (action === 'reload') {
 				await refresh(true);
 			} else if (action === 'options' && revision) {
@@ -190,7 +203,7 @@
 		untrack(async () => {
 			if (!panel) await operate('open');
 			if (!panel) return;
-			if (stages.some(([value]) => value === wanted)) go(wanted);
+			if (wanted) go(wanted);
 			focusTarget = target;
 			await tick();
 			const row = target && document.getElementById('mode-' + id + '-' + target);
@@ -201,6 +214,39 @@
 	$effect(() => { if (panel) noteStatus(id, panel.status); });
 	onDestroy(() => { latest++; clearInterval(timer); });
 </script>
+
+{#snippet form_field(field: Field)}
+						<div class="field" class:sm:col-span-2={field.kind === 'lines'}>
+		<label class="field">{@render field_label(field.label, field.hint)}
+			{#if field.kind === 'lines'}
+				<textarea class="control" bind:value={config[field.key]} rows="3"></textarea>
+			{:else if field.kind === 'secret'}
+				<input class="control" type="password" autocomplete="new-password"
+					bind:value={credentials[field.key]} placeholder={panel?.bound?.includes(field.key) ? 'Saved. Paste a new one to replace it.' : 'Paste to connect'}
+					onchange={() => { if (progressive && credentials[field.key]) void operate('credential'); }}
+					onkeydown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
+			{:else if progressive && Object.keys(options[field.key] ?? {}).length && !manual[field.key]}
+				<select class="control" value={config[field.key] ?? ''} onchange={e => choose(field, e.currentTarget.value)}>
+					<option value="">Select {field.label}</option>
+					{#if config[field.key] && !Object.hasOwn(options[field.key], config[field.key])}
+						<option value={config[field.key]}>{config[field.key]} (current value)</option>
+					{/if}
+					{#each Object.entries(options[field.key]) as [value,label]}<option {value}>{label === value ? label : label + ' · ' + value}</option>{/each}
+				</select>
+			{:else if progressive}
+				<input class="control" value={config[field.key] ?? ''} disabled={!!field.dependsOn && !config[field.dependsOn]}
+					onchange={e => choose(field, e.currentTarget.value.trim())} />
+			{:else}
+				<input class="control" list={'options-'+field.key} bind:value={config[field.key]} />
+				<datalist id={'options-'+field.key}>{#each Object.entries(panel?.choices?.[field.key] ?? {}) as [value,label]}<option {value}>{label}</option>{/each}</datalist>
+			{/if}
+		</label>
+		{#if progressive && Object.keys(options[field.key] ?? {}).length}
+			<button type="button" class="link self-start" aria-label={(manual[field.key] ? 'Choose from list' : 'Enter manually') + ' · ' + field.label}
+				onclick={() => manual[field.key] = !manual[field.key]}>{manual[field.key] ? 'Choose from list' : 'Enter manually'}</button>
+		{/if}
+	</div>
+{/snippet}
 
 {#snippet field_label(text: string, hint?: string)}
 	<span class="text-xs font-medium text-[var(--color-ink-muted)]">{text}</span>
@@ -248,68 +294,58 @@
 		</nav>
 
 		<div class="space-y-4 px-4 py-4">
-		{#if stage === 'connection' || stage === 'policy'}
-			<fieldset class="grid gap-x-4 gap-y-3 sm:grid-cols-2" disabled={busy}>
-				<legend class="sr-only">{stage === 'policy' ? 'Identity policy' : 'Connection'}</legend>
-				{#if stage === 'connection' && (!progressive || canDiscover || panel.hostname)}
-					<label class="field">{@render field_label('Public hostname', panel.hostname ? 'Saved. The hostname cannot change after the first save.' : '')}
-						<input class="control font-mono" bind:value={hostname} disabled={!!panel.hostname} placeholder="mcp.example.com" list={'hosts-'+id} />
-						<datalist id={'hosts-'+id}>{#each Object.entries(options.publicHostname ?? {}) as [value,label]}<option {value}>{label}</option>{/each}</datalist>
-					</label>
-				{/if}
-				{#each panel.form.fields.filter(f => f.stage === stage && (!progressive || canDiscover || panel?.hostname || f.kind === 'secret')) as field (field.key)}
-					<div class="field" class:sm:col-span-2={field.kind === 'lines'}>
-						<label class="field">{@render field_label(field.label, field.hint)}
-							{#if field.kind === 'lines'}
-								<textarea class="control" bind:value={config[field.key]} rows="3"></textarea>
-							{:else if field.kind === 'secret'}
-								<input class="control" type="password" autocomplete="new-password"
-									bind:value={credentials[field.key]} placeholder={panel.bound?.includes(field.key) ? 'Saved. Leave blank to keep it.' : ''} />
-							{:else if progressive && Object.keys(options[field.key] ?? {}).length && !manual[field.key]}
-								<select class="control" value={config[field.key] ?? ''} onchange={e => choose(field, e.currentTarget.value)}>
-									<option value="">Select {field.label}</option>
-									{#if config[field.key] && !Object.hasOwn(options[field.key], config[field.key])}
-										<option value={config[field.key]}>{config[field.key]} (current value)</option>
-									{/if}
-									{#each Object.entries(options[field.key]) as [value,label]}<option {value}>{label} · {value}</option>{/each}
-								</select>
-							{:else if progressive}
-								<input class="control" value={config[field.key] ?? ''} disabled={!!field.dependsOn && !config[field.dependsOn]}
-									onchange={e => choose(field, e.currentTarget.value.trim())} />
-							{:else}
-								<input class="control" list={'options-'+field.key} bind:value={config[field.key]} />
-								<datalist id={'options-'+field.key}>{#each Object.entries(panel.choices?.[field.key] ?? {}) as [value,label]}<option {value}>{label}</option>{/each}</datalist>
-							{/if}
+		{#if stage === 'setup'}
+			{@const ready = !progressive || canDiscover || !!panel.hostname}
+			{#each [['connection', ''], ['policy', 'Who can sign in']] as [part, heading]}
+				{@const fields = panel.form.fields.filter(f => f.stage === part && (ready || f.kind === 'secret'))}
+				{#if fields.length || (part === 'connection' && ready)}
+				<fieldset class="grid gap-x-4 gap-y-3 sm:grid-cols-2" disabled={busy}>
+					<legend class={heading ? 'mb-1 text-xs font-medium text-[var(--color-ink-muted)]' : 'sr-only'}>{heading || 'Connection'}</legend>
+					{#each fields.filter(f => !f.advanced) as field (field.key)}{@render form_field(field)}{/each}
+					{#if fields.some(f => f.advanced)}
+						<details class="sm:col-span-2" open={fields.some(f => f.advanced && config[f.key]) || undefined}>
+							<summary class="cursor-pointer text-xs font-medium text-[var(--color-ink-muted)]">More options</summary>
+							<div class="mt-3 grid gap-x-4 gap-y-3 sm:grid-cols-2">
+								{#each fields.filter(f => f.advanced) as field (field.key)}{@render form_field(field)}{/each}
+							</div>
+						</details>
+					{/if}
+					{#if part === 'connection' && ready}
+						<label class="field">{@render field_label('Public hostname', panel.hostname ? 'Saved. The hostname cannot change after the first save.' : '')}
+							<input class="control font-mono" bind:value={hostname} disabled={!!panel.hostname} placeholder="mcp.example.com" list={'hosts-'+id} />
+							<datalist id={'hosts-'+id}>{#each Object.entries(options.publicHostname ?? {}) as [value,label]}<option {value}>{label}</option>{/each}</datalist>
 						</label>
-						{#if progressive && Object.keys(options[field.key] ?? {}).length}
-							<button type="button" class="link self-start" aria-label={(manual[field.key] ? 'Choose from list' : 'Enter manually') + ' · ' + field.label}
-								onclick={() => manual[field.key] = !manual[field.key]}>{manual[field.key] ? 'Choose from list' : 'Enter manually'}</button>
-						{/if}
-					</div>
-				{/each}
-			</fieldset>
-			{#if progressive && hasSecret && stage === 'connection'}
-				<button class="btn-quiet" disabled={busy || !Object.values(credentials).some(Boolean)} onclick={() => operate('credential')}>Connect with credential</button>
-			{/if}
-			{#if discoveryMessage}<p role="status" class="text-sm text-[var(--color-ink-muted)]">{discoveryMessage}</p>{/if}
-			{#if stage === 'connection' && panel.form.oauth}
-				<fieldset class="space-y-3 rounded-[var(--radius-lg)] border border-[var(--color-line)] p-3" disabled={busy}>
-					<legend class="px-1 text-sm font-medium">Account sign-in {#if panel.oauthConnected}<span class="pill ml-1" style="--tone: var(--color-state-running)"><span class="dot"></span>Connected</span>{/if}</legend>
-					<div class="field">
-						<span class="text-xs font-medium text-[var(--color-ink-muted)]">Register a PKCE client with this callback URL</span>
-						<code class="break-all rounded-md bg-[var(--color-surface-2)] px-2 py-1.5 font-mono text-xs">{window.location.origin + callbackPath}</code>
-					</div>
-					<label class="field">{@render field_label('OAuth client ID')}<input class="control font-mono" bind:value={clientId} /></label>
-					<p class="text-xs text-[var(--color-ink-dim)]">Required permissions: {panel.form.oauth.scopes.join(', ')}</p>
-					{#each panel.form.oauth.optionalScopes as scope}
-						<label class="flex items-center gap-2 text-sm"><input type="checkbox" class="accent-[var(--color-accent)]" value={scope} bind:group={optionalScopes} /> {scope}</label>
-					{/each}
-					<button class="btn-quiet" disabled={(!progressive && !hostname) || !clientId.trim()} onclick={() => operate('connect')}>{panel.form.oauth.label}</button>
+					{/if}
 				</fieldset>
-			{/if}
-		{:else if stage === 'targets'}
+				{/if}
+				{#if part === 'connection'}
+					{#if discoveryMessage}
+						<p role="status" class="text-sm text-[var(--color-ink-muted)]">{discoveryMessage}
+							<button class="link ml-1" disabled={busy} onclick={() => operate('options')}>Refresh lists</button></p>
+					{/if}
+					{#if panel.form.oauth}
+						<details class="rounded-[var(--radius-lg)] border border-[var(--color-line)]" open={panel.oauthConnected || undefined}>
+							<summary class="cursor-pointer px-3 py-2 text-sm font-medium">Or sign in with an OAuth client {#if panel.oauthConnected}<span class="pill ml-1" style="--tone: var(--color-state-running)"><span class="dot"></span>Connected</span>{/if}</summary>
+							<fieldset class="space-y-3 border-t border-[var(--color-line)] p-3" disabled={busy}>
+								<legend class="sr-only">Account sign-in</legend>
+								<div class="field">
+									<span class="text-xs font-medium text-[var(--color-ink-muted)]">Register a PKCE client with this callback URL</span>
+									<code class="break-all rounded-md bg-[var(--color-surface-2)] px-2 py-1.5 font-mono text-xs">{window.location.origin + callbackPath}</code>
+								</div>
+								<label class="field">{@render field_label('OAuth client ID')}<input class="control font-mono" bind:value={clientId} /></label>
+								<p class="text-xs text-[var(--color-ink-dim)]">Required permissions: {panel.form.oauth.scopes.join(', ')}</p>
+								{#each panel.form.oauth.optionalScopes as scope}
+									<label class="flex items-center gap-2 text-sm"><input type="checkbox" class="accent-[var(--color-accent)]" value={scope} bind:group={optionalScopes} /> {scope}</label>
+								{/each}
+								<button class="btn-quiet" disabled={(!progressive && !hostname) || !clientId.trim()} onclick={() => operate('connect')}>{panel.form.oauth.label}</button>
+							</fieldset>
+						</details>
+					{/if}
+				{/if}
+			{/each}
+			{#if ready}
 			<fieldset disabled={busy}>
-				<legend class="mb-2 text-xs text-[var(--color-ink-dim)]">Choose how each server or group is published. Private keeps it off the public hostname.</legend>
+				<legend class="mb-1 text-xs font-medium text-[var(--color-ink-muted)]">What to publish</legend>
 				<ul class="divide-y divide-[var(--color-line)] rounded-[var(--radius-lg)] border border-[var(--color-line)]">
 					{#each Object.entries(panel.registry) as [key,target]}
 						<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2" class:focused={key === focusTarget}>
@@ -327,6 +363,7 @@
 					{/each}
 				</ul>
 			</fieldset>
+			{/if}
 		{:else}
 			{#if panel.preview?.length}
 				<div class="space-y-1.5">
@@ -363,16 +400,17 @@
 		{/if}
 		</div>
 
+		{#if stage === 'status' || !progressive || canDiscover || panel.hostname}
 		<footer class="flex flex-wrap items-center gap-2 border-t border-[var(--color-line)] bg-[var(--color-surface-2)] px-4 py-3">
-			<button class="btn-primary" disabled={busy || !hostname} onclick={() => operate('save')}>Save and reconcile</button>
-			{#if nextStage && stage !== 'status'}<button class="btn-quiet" onclick={() => go(nextStage[0])}>Continue</button>{/if}
-			<span class="ml-auto flex flex-wrap gap-1">
-				{#each [['discover','Discover resources'],['preview','Preview next change'],['sync','Resynchronize']] as [action,label]}
-					<button class="btn-ghost" disabled={busy || (action === 'discover' ? !(panel.revision || (progressive && canDiscover)) : !panel.hostname)}
-						onclick={() => operate(progressive && action === 'discover' ? 'options' : action)}>{label}</button>
-				{/each}
-			</span>
+			{#if stage === 'setup'}
+				<button class="btn-primary" disabled={busy || !hostname} onclick={() => operate('save')}>{panel.hostname ? 'Save and publish' : 'Publish'}</button>
+				{#if !hostname && (canDiscover || !progressive)}<span class="text-xs text-[var(--color-ink-dim)]">Choose a public hostname to publish.</span>{/if}
+			{:else}
+				<button class="btn-quiet" onclick={() => go('setup')}>Edit setup</button>
+				<button class="btn-ghost ml-auto" disabled={busy || !panel.hostname} onclick={() => operate('sync')}>Resynchronize</button>
+			{/if}
 		</footer>
+		{/if}
 	</section>
 
 	{#if confirming}

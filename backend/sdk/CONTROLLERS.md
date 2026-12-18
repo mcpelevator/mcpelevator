@@ -138,10 +138,18 @@ A controller can declare an optional `dependsOn` on a text field. Its value is t
  {"key":"project","label":"Project","kind":"text","dependsOn":"workspace"}]
 ```
 
-The dashboard offers credential-first setup for dependent forms with a secret or OAuth binding. Without a credential binding, administrators can enter the hostname and fields immediately or select **Discover resources** to create a hostname-free draft and load choices. A revision-checked PUT with `hostname: null` and empty targets creates a draft for an approved controller. Protected bindings and OAuth use their existing grants. The draft reserves no hostname and does not schedule reconciliation. Saving a hostname activates normal scheduling. An existing hostname reservation cannot be cleared this way.
+The dashboard offers credential-first setup for dependent forms with a secret or OAuth binding. Without a credential binding, opening the integration creates a hostname-free draft and loads choices. A revision-checked PUT with `hostname: null` and empty targets creates a draft for an approved controller. Protected bindings and OAuth use their existing grants. The draft reserves no hostname and does not schedule reconciliation. Saving a hostname activates normal scheduling. An existing hostname reservation cannot be cleared this way.
 
 An administrator can POST `discovery/options` with `{"revision":"<saved revision>","config":{"workspace":"w1"}}`. The host dispatches the existing `discover` action with the draft field values, saved credentials and an empty hostname during initial setup. The worker can return `{"workspace":{"w1":"Research"},"project":{"p3":"Reports"}}` in its existing `choices` mapping. The response contains status, message and choices for this request. Discovery leaves exposure, form edits, approvals and ownership checkpoints unchanged. The host persists a rotated OAuth grant. Changing a parent clears descendant selections before loading new options. Operators can enter IDs manually with restricted credentials.
 
 A controller may also set `hostnameOptionsFrom` to a text field key. Changing that field refreshes discovery and clears an unsaved hostname. Return suggested public hostnames in the reserved `choices.publicHostname` map. Administrators can also enter a new hostname. An existing reservation remains fixed.
+
+The dashboard keeps setup short without extra declarations:
+
+- Pasting a credential connects and loads choices. Discovery runs again whenever a parent changes, so there is no separate discovery button.
+- A field with exactly one discovered choice is selected for the administrator, and its own children load next. An account with one zone and one tunnel needs no selections at all.
+- With `hostnameOptionsFrom`, choosing that field suggests `mcp.` followed by the choice's label as the hostname, unless a hostname was already typed or saved.
+- A field's optional `default` (up to 2,000 characters) fills the form on first setup. It's never applied over a saved value.
+- A field with `"advanced": true` is folded under **More options** in its section, so the fields most people need come first.
 
 Existing controllers without dependencies retain their setup flow and worker signature. Packages declaring dependent fields require a host with this additive capability. Earlier strict manifest parsers reject the new field at review.

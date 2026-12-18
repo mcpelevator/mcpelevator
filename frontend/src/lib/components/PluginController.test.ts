@@ -25,11 +25,10 @@ it('renders package-defined setup and approves the exact reviewed change', async
 	try {
 		click(target, 'Manage integration');
 		await vi.waitFor(() => expect(target.textContent).toContain('Adopt record 82'));
-		click(target, 'Connection');
+		click(target, 'Setup');
 		expect(target.querySelector('input[type=password]')).toBeTruthy();
-		click(target, 'Endpoints');
 		expect(target.textContent).toContain('Scoped token');
-		click(target, 'Synchronization');
+		click(target, 'Status');
 		click(target, 'Approve reviewed change');
 		await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith('/settings/plugins/org.example/inventory/controller/approve',
 			expect.objectContaining({method:'POST',body:JSON.stringify({approval:panel.review})})));
@@ -59,11 +58,13 @@ it('ignores a late poll and reloads a conflicting save using the current form sc
 		late.resolve(panel);
 		await vi.advanceTimersByTimeAsync(0);
 		expect(target.textContent).toContain('Synced');
-		click(target, 'Save and reconcile');
+		click(target, 'Edit setup');
+		click(target, 'Save and publish');
 		await vi.advanceTimersByTimeAsync(0);
 		click(target, 'Discard edits and reload saved configuration');
 		await vi.advanceTimersByTimeAsync(0);
-		click(target, 'Save and reconcile');
+		click(target, 'Edit setup');
+		click(target, 'Save and publish');
 		const options = api.request.mock.lastCall?.[1];
 		const submission = JSON.parse(options.body);
 		expect(submission.revision).toBe('r2');
@@ -95,8 +96,8 @@ it('connects before a hostname and scopes the unsaved choices to the selected pa
 		const token = target.querySelector<HTMLInputElement>('input[type=password]')!;
 		token.value = 'local-credential';
 		token.dispatchEvent(new Event('input', {bubbles:true}));
+		token.dispatchEvent(new Event('change', {bubbles:true}));
 		flushSync();
-		click(target, 'Connect with credential');
 		await vi.waitFor(() => expect(target.textContent).toContain('Alpha'));
 		const setup = JSON.parse(api.request.mock.calls[1][1].body);
 		expect(setup).toMatchObject({hostname:null,credentials:{token:'local-credential'},targets:{}});
@@ -108,7 +109,8 @@ it('connects before a hostname and scopes the unsaved choices to the selected pa
 		}
 		select(0,'a');
 		await vi.waitFor(() => expect(target.textContent).toContain('Alpha project'));
-		select(1,'p');
+		// The only project is selected for the administrator.
+		expect(target.querySelectorAll('select')[1].value).toBe('p');
 		const host = target.querySelector<HTMLInputElement>('input[placeholder="mcp.example.com"]')!;
 		host.value = 'alpha.example.test';
 		host.dispatchEvent(new Event('input', {bubbles:true}));
@@ -121,7 +123,7 @@ it('connects before a hostname and scopes the unsaved choices to the selected pa
 	} finally { await unmount(instance); }
 });
 
-it('discovers and saves dependent fields on first setup without credentials', async () => {
+it('selects single choices on first setup without credentials, so publishing needs only a hostname', async () => {
 	const panel = {
 		form: {title:'Inventory', modes:{}, fields:[
 			{key:'workspace', kind:'text', label:'Workspace', stage:'connection'},
@@ -148,22 +150,14 @@ it('discovers and saves dependent fields on first setup without credentials', as
 	try {
 		click(target, 'Manage integration');
 		await vi.waitFor(() => expect(target.textContent).toContain('Public hostname'));
-		expect(target.textContent).not.toContain('Connect with credential');
-		click(target, 'Discover resources');
-		await vi.waitFor(() => expect(target.textContent).toContain('Research'));
-		expect(submissions).toEqual([{hostname:null, config:{}, targets:{}, credentials:{}, revision:''}]);
-		const workspace = target.querySelector('select')!;
-		workspace.value = 'w1';
-		workspace.dispatchEvent(new Event('change', {bubbles:true}));
 		await vi.waitFor(() => expect(target.textContent).toContain('Reports'));
-		const project = target.querySelectorAll('select')[1];
-		project.value = 'p3';
-		project.dispatchEvent(new Event('change', {bubbles:true}));
+		expect(submissions).toEqual([{hostname:null, config:{}, targets:{}, credentials:{}, revision:''}]);
+		expect([...target.querySelectorAll('select')].slice(0, 2).map(s => s.value)).toEqual(['w1', 'p3']);
 		const hostname = target.querySelector<HTMLInputElement>('input[placeholder="mcp.example.com"]')!;
 		hostname.value = 'inventory.example.test';
 		hostname.dispatchEvent(new Event('input', {bubbles:true}));
 		flushSync();
-		click(target, 'Save and reconcile');
+		click(target, 'Publish');
 		await vi.waitFor(() => expect(submissions.at(-1)).toEqual({hostname:'inventory.example.test',
 			config:{workspace:'w1',project:'p3'}, targets:{}, credentials:{}, revision:'r1'}));
 	} finally { await unmount(instance); }
@@ -193,4 +187,23 @@ it('requires an explicit acknowledgement before removing provider sign-in', asyn
 		await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith('/settings/plugins/org.example/cloudflare/controller/approve',
 			expect.objectContaining({body:JSON.stringify({approval:panel.review, acknowledge:true})})));
 	} finally { await unmount(instance); target.remove(); }
+});
+
+it('prefills declared defaults and suggests a hostname under the only zone', async () => {
+	const panel = {
+		form: {title:'Cloudflare', modes:{bearer:'Native bearer'}, hostnameOptionsFrom:'zone', fields:[
+			{key:'zone', kind:'text', label:'DNS zone', stage:'connection'},
+			{key:'redirects', kind:'lines', label:'Redirect URIs', stage:'policy', default:'https://claude.ai/api/mcp/auth_callback'}]},
+		registry:{}, revision:'r1', config:{}
+	};
+	api.request.mockReset().mockImplementation(async (url: string) => url.endsWith('/discovery/options')
+		? {choices:{zone:{z1:'Example.com'}}, message:'Ready'} : panel);
+	const target = document.createElement('div');
+	const instance = mount(PluginController, {target, props:{id:'org.example/cloudflare'}});
+	try {
+		click(target, 'Manage integration');
+		await vi.waitFor(() => expect(target.querySelector<HTMLInputElement>('input[placeholder="mcp.example.com"]')!.value).toBe('mcp.example.com'));
+		expect(target.querySelector('textarea')!.value).toBe('https://claude.ai/api/mcp/auth_callback');
+		expect(target.querySelector('select')!.value).toBe('z1');
+	} finally { await unmount(instance); }
 });

@@ -27,6 +27,10 @@ class FormField(Model):
     stage: Literal["connection", "policy"] = "connection"
     hint: str = Field(default="", max_length=400)
     dependsOn: Key | None = None
+    # Prefilled on first setup; the administrator can still change it.
+    default: str = Field(default="", max_length=2000)
+    # Rarely needed: the dashboard folds it under "More options".
+    advanced: bool = False
 
 
 Scope = Annotated[str, Field(pattern=r"^[\x21\x23-\x5b\x5d-\x7e]{1,96}$")]

@@ -54,6 +54,6 @@ it('opens at the requested tab and focuses the requested server', async () => {
 	page.url = new URL('http://localhost/instance/plugins?integration=org.example%2Fcloudflare&stage=targets&target=b');
 	flushSync();
 	await vi.waitFor(() => expect(document.activeElement?.id).toBe('mode-org.example/cloudflare-b'));
-	expect(target.querySelector('[aria-current=step]')?.textContent).toBe('Endpoints');
+	expect(target.querySelector('[aria-current=step]')?.textContent).toBe('Setup');
 	expect(pluginMenus.items[0].status).toBe('blocked');
 });
