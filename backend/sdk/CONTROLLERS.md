@@ -101,7 +101,7 @@ A controller package can add entries to the dashboard's menus with `ui.menu@1` c
 | `menu` | `navigation` adds a link to the sidebar's Instance section, with a badge while the controller needs review, is blocked or is retrying. `server.actions` adds an item to each server's **More** menu. `palette` adds a command palette entry. |
 | `label` | Up to 60 characters. Sorted by `order` (default 0). |
 | `open` | Opens the package's integration panel at `connection`, `policy`, `targets` or `status`. From a server's menu, `targets` also focuses that server's row. |
-| `run` | Runs `sync` or `preview`, the same as the panel's buttons. Approving a review still happens in the panel. |
+| `run` | Runs `sync` or `preview`. Allowed only in `palette`. Approving a review still happens in the panel. |
 | `href` | Opens an `https://` page in a new tab, such as the provider's own console. |
 
 Each entry takes exactly one of `open`, `run` or `href`. Menus are listed only to administrators, only while the package is approved and enabled, and never in plugin recovery mode. Hosts without this point reject the package, so raise the plugin's minimum host when you add menus.

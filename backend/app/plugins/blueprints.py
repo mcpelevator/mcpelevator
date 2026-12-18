@@ -202,6 +202,9 @@ class Menu(WireModel):
     def one_action(self):
         if sum(v is not None for v in (self.open, self.run, self.href)) != 1:
             raise ValueError("A menu entry takes exactly one of open, run or href")
+        if self.run is not None and self.menu != "palette":
+            # Sidebar and server menu entries are links; only the palette runs actions.
+            raise ValueError("Run entries belong in the palette menu")
         return self
 
 

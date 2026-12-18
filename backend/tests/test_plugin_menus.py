@@ -28,6 +28,8 @@ def test_controller_package_accepts_menu_entries():
     [FORM, {**NAV, "open": None}],  # no action
     [FORM, {**NAV, "open": None, "href": "http://dash.example.test"}],  # not https
     [FORM, {**NAV, "open": None, "href": "javascript:alert(1)"}],
+    [FORM, {**NAV, "open": None, "run": "sync"}],  # run outside the palette
+    [FORM, {**NAV, "menu": "server.actions", "open": None, "run": "preview"}],
     [FORM, {**NAV, "menu": "sidebar"}],
 ])
 def test_invalid_menu_entries_fail_closed(contributes):

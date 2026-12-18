@@ -178,8 +178,8 @@ export type MenuContribution = {
 } & (
   /** Open this package's integration panel at a tab. From server.actions, the server's row is focused. */
   | {open: 'connection' | 'policy' | 'targets' | 'status'}
-  /** Run a controller action, as the panel's buttons do. */
-  | {run: 'sync' | 'preview'}
+  /** Run a controller action. Only in the palette menu. */
+  | {menu: 'palette'; run: 'sync' | 'preview'}
   /** Open an https page in a new tab. */
   | {href: `https://${string}`}
 );
