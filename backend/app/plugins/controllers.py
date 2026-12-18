@@ -38,6 +38,22 @@ def installed(session, identity):
     return item, item.package.contributes[0]
 
 
+def menus(session):
+    """Menu entries of enabled controller packages, with each controller's status for badges."""
+    if get_settings().plugin_recovery:
+        return []
+    entries = []
+    for item in packages(session=session):
+        contributes = item.package.contributes
+        if not contributes or not isinstance(contributes[0], Controller) or not item.review(session)["enabled"]:
+            continue
+        status = read(session, item.id).get("status", "")
+        for entry in contributes[1:]:
+            entries.append({"plugin": item.id, "title": contributes[0].title, "status": status,
+                            **entry.model_dump(exclude={"point"}, exclude_none=True)})
+    return sorted(entries, key=lambda e: (e["menu"], e["order"], e["plugin"], e["id"]))
+
+
 def registry_view(session):
     generations = repo.setting_get(session, "group.generations", {})
     rows = session.exec(select(Server.id, Server.name, Server.slug, Server.created_at,
@@ -86,6 +102,7 @@ def public_status(row):
         "status",
         "message",
         "review",
+        "exposure",
         "recipes",
         "preview",
         "choices",
@@ -113,6 +130,7 @@ def retry(row, message):
         message=message,
         routes={},
         review="",
+        exposure=[],
         recipes={},
         attempts=attempts,
         next=time.time() + min(300, 2**attempts),
@@ -271,6 +289,14 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
         if outcome.outputs and "credentials.bind" not in item.package.requests:
             raise ValueError("Missing credentials grant")
         routes = validated_routes(outcome, params["targets"], view)
+        if outcome.exposure:
+            if contribution.exposureReviewVersion != 1:
+                raise ValueError("Undeclared exposure review")
+            # Only a selected target's canonical path, which the host always serves
+            # behind its own bearer or assertion check, may lose provider sign-in.
+            selected = {view[t]["path"] for t in params["targets"] if t in view}
+            if not set(outcome.exposure) <= selected:
+                raise ValueError("Exposure outside selected targets")
         if "principals.match" not in item.package.requests and any(
             e.assertion and e.assertion.userClaim for e in outcome.endpoints
         ):
@@ -307,6 +333,7 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
             row.update(
                 message=outcome.message,
                 review=outcome.review,
+                exposure=outcome.exposure,
                 choices=outcome.choices or row.get("choices", {}),
             )
         elif outcome.status == "retry":
@@ -317,6 +344,7 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
                 status=outcome.status,
                 message=outcome.message,
                 review=outcome.review,
+                exposure=outcome.exposure,
                 choices=outcome.choices or row.get("choices", {}),
                 attempts=0,
                 next=time.time() + delay,
@@ -327,7 +355,7 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
                     row.update(routes=routes, recipes=outcome.recipes)
     except controller_oauth.ReconnectRequired:
         row.update(status="blocked", message="Reconnect account OAuth to resume synchronization.",
-                   oauthGrant=None, routes={}, recipes={}, review="", next=time.time() + contribution.interval)
+                   oauthGrant=None, routes={}, recipes={}, review="", exposure=[], next=time.time() + contribution.interval)
         row["oauthRequired"] = True
     except Exception:  # noqa: BLE001 - worker exceptions may contain credentials
         if draft_config is not None:

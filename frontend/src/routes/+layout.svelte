@@ -16,6 +16,7 @@
 	import { FirstClientProgress } from '#lib/firstClient.svelte.js';
 	import { setConsole } from '#lib/consoleAuth.js';
 	import { build } from '#lib/build.svelte.js';
+	import { clearPluginMenus, loadPluginMenus } from '#lib/pluginMenus.svelte.js';
 	import UserMenu from '#lib/components/UserMenu.svelte';
 	import Logo from '#lib/components/Logo.svelte';
 	import Toast from '#lib/components/Toast.svelte';
@@ -96,6 +97,8 @@
 				} else if (status.user) {
 					const result = await request<ShellSummary>('/shell/summary');
 					if (!cancelled) summary = result;
+					if (status.user.role === 'admin') void loadPluginMenus();
+					else clearPluginMenus();
 				} else {
 					summary = null;
 				}

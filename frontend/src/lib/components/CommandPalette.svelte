@@ -2,17 +2,18 @@
 	import { writeClipboard } from '#lib/clipboard.js';
 	import { flashToast } from '#lib/toast.svelte.js';
 	import { goto } from '$app/navigation';
-	import { listGroups, listServers } from '#lib/api.js';
+	import { errorMessage, listGroups, listServers } from '#lib/api.js';
 	import { groupsHref, navigationSections, reference } from '#lib/navigation.js';
 	import type { GroupInfo, ListedServer, ServerSummary } from '#lib/types.js';
 	import { SLOW_POLL_MS, primaryServerAction, type PrimaryServerAction } from '#lib/startup.js';
 	import RestartButton from './RestartButton.svelte';
 	import ServerActionButton from './ServerActionButton.svelte';
 	import { tick, flushSync } from 'svelte';
+	import { menuHref, pluginMenus, runMenu, type PluginMenu } from '#lib/pluginMenus.svelte.js';
 
 	let { admin, ontheme }: { admin: boolean; ontheme: () => void } = $props();
 	type Lifecycle = { action: PrimaryServerAction | 'restart'; server: ServerSummary };
-	type Command = { label: string; detail: string } & ({ href: string } | { url: string } | { theme: true } | Lifecycle);
+	type Command = { label: string; detail: string } & ({ href: string } | { url: string } | { theme: true } | { plugin: PluginMenu } | Lifecycle);
 	let pendingId = $state('');
 	let error = $state('');
 	let busy = $state(false);
@@ -46,6 +47,9 @@
 		for (const link of reference) commands.push({ ...link, detail: 'Reference' });
 		commands.push({theme: true, label: 'Theme', detail: 'User menu setting'});
 		commands.push({label: 'Add server', detail: 'Action', href: '/add'});
+		for (const entry of pluginMenus.items) {
+			if (entry.menu !== 'server.actions') commands.push({ plugin: entry, label: entry.label, detail: entry.title + ' · Plugin' });
+		}
 		for (const server of servers) {
 			const url = server.urls.mcp ?? server.urls.rest;
 			if (url) commands.push({label: 'Copy URL · ' + server.name, detail: server.slug, url});
@@ -64,6 +68,7 @@
 	function commandId(command: Command) {
 		if ('theme' in command) return 'theme';
 		if ('action' in command) return command.action + ':' + command.server.id;
+		if ('plugin' in command) return 'plugin:' + command.plugin.plugin + '/' + command.plugin.id;
 		const target = 'href' in command ? command.href : command.url;
 		return target + ' ' + command.label;
 	}
@@ -144,6 +149,19 @@
 		} else if ('theme' in command) {
 			focusThemeOnClose = true;
 			dialog.close();
+		} else if ('plugin' in command) {
+			const entry = command.plugin;
+			dialog.close();
+			if (entry.href) window.open(entry.href, '_blank', 'noopener,noreferrer');
+			else if (!entry.run) void goto(menuHref(entry));
+			else {
+				try {
+					const result = await runMenu(entry);
+					flashToast(entry.title + ': ' + (result?.message || 'Started'), 'info');
+				} catch (e) {
+					flashToast(entry.label + ': ' + errorMessage(e));
+				}
+			}
 		} else if ('url' in command) {
 			const owner = opened;
 			busy = true;

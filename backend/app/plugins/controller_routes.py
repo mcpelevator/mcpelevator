@@ -166,6 +166,8 @@ async def discover_options(namespace: str, name: str, draft: DraftOptions, reque
 
 class Command(Model):
     approval: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
+    # Required to approve a review that removes provider sign-in from public paths.
+    acknowledge: bool = False
 
 
 @router.post("/{action}")
@@ -185,6 +187,10 @@ async def operate(
                 not cmd.approval or cmd.approval != row.get("review")
             ):
                 raise HTTPException(409, "Preview changed. Review again.")
+            if action == "approve" and row.get("exposure") and not cmd.acknowledge:
+                raise HTTPException(
+                    409, "Confirm that the listed endpoints will no longer require provider sign-in."
+                )
             if not admin_now(session, admin):
                 raise HTTPException(403, "Admin role required")
         await engine.run(

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { navigationSections, reference, type Link } from '#lib/navigation.js';
 	import { page } from '$app/state';
+	import { ATTENTION, CONTROLLER_STATUS, menuHref, menusFor } from '#lib/pluginMenus.svelte.js';
 
 	let { admin, setupProgress, attention, groupCount, tokenCount, userCount, sso, onfollow }: {
 		admin: boolean; setupProgress?: number; attention?: number; groupCount?: number; tokenCount?: number; userCount?: number; sso: boolean; onfollow?: () => void
@@ -40,6 +41,16 @@
 		<details open>
 			<summary class="mb-1 cursor-pointer rounded-lg p-2 text-xs font-semibold text-ink-muted">{section.label}</summary>
 			{#each section.items as link (link.href)}{@render item(link)}{/each}
+			{#if section.label === 'Instance'}
+				{#each menusFor('navigation') as entry (entry.plugin + '/' + entry.id)}
+					<a href={menuHref(entry)} onclick={onfollow} class="shell-link" {...entry.href ? {target: '_blank', rel: 'noopener noreferrer'} : {}}>
+						<span>{entry.label}</span>
+						{#if ATTENTION.has(entry.status)}
+							<span class="text-xs" style="color: {CONTROLLER_STATUS[entry.status][1]}">{CONTROLLER_STATUS[entry.status][0]}</span>
+						{/if}
+					</a>
+				{/each}
+			{/if}
 		</details>
 	{/each}
 	<div class="mt-auto border-t border-line pt-3">

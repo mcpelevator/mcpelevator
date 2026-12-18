@@ -7,7 +7,7 @@ from app.auth import policy
 from app.auth.principal import Principal, current_principal, require_admin
 from app.db import get_session, repo
 from app.groups import registry
-from app.plugins import managed, registry_routes
+from app.plugins import controllers, managed, registry_routes
 from app.plugins.inventory import check_approval, installed, save
 from app.plugins.recipes import discover, pin_key
 from app.plugins.recovery import recovery_report
@@ -27,6 +27,11 @@ router.include_router(registry_routes.router)
 @router.get("", dependencies=[Depends(require_admin)])
 def inventory(session: Annotated[Session, Depends(get_session)]):
     return [bundle.review(session) for bundle in installed(session)]
+
+
+@router.get("/menus", dependencies=[Depends(require_admin)])
+def menus(session: Annotated[Session, Depends(get_session)]):
+    return controllers.menus(session)
 
 
 @router.get("/recovery")

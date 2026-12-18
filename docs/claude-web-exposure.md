@@ -636,6 +636,13 @@ Either tunnel gives you a public HTTPS URL mapped to `http://127.0.0.1:8080`:
   or add a second self-hosted Access app for `/s/<slug>` and `/s/<slug>/*` with a
   **Bypass** policy. mcpelevator's `bearer` check still guards that path.
 
+  The official Cloudflare plugin (0.4.0 or later) can do this for you. Set the
+  endpoint to **Native bearer outside Access**. The plugin shows a review naming
+  the exact URL and every Access app that covers it, and the dashboard asks you
+  to confirm that Cloudflare sign-in no longer applies there before it creates
+  the path-scoped Bypass app. The gateway still requires a scoped mcpelevator
+  token on that path, and every other path on the hostname stays closed.
+
 ### Step 4 — Verify the token is required
 
 ```bash

@@ -31,6 +31,7 @@
 	import { effectiveWindowDays, toolBadge } from '#lib/usage.js';
 	import AccountSetup from '#lib/components/AccountSetup.svelte';
 	import DashboardSlots from '#lib/components/DashboardSlots.svelte';
+	import { menuHref, menusFor } from '#lib/pluginMenus.svelte.js';
 	import ConnectionCheck from '#lib/components/ConnectionCheck.svelte';
 	import ConnectPanel from '#lib/components/ConnectPanel.svelte';
 	import CopyButton from '#lib/components/CopyButton.svelte';
@@ -1161,6 +1162,11 @@
 							</svg>
 							Edit
 						</a>
+						{#each menusFor('server.actions') as entry (entry.plugin + '/' + entry.id)}
+							<a href={menuHref(entry, server.id)} {...entry.href ? {target: '_blank', rel: 'noopener noreferrer'} : {}}
+								class="flex flex-col rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] px-3.5 py-2 text-sm font-medium text-[var(--color-ink-muted)] transition hover:border-[var(--color-line-strong)] hover:text-[var(--color-ink)]"
+								><span class="whitespace-nowrap">{entry.label}</span><span class="whitespace-nowrap text-xs font-normal text-[var(--color-ink-dim)]">{entry.title}</span></a>
+						{/each}
 					</div>
 				</details>
 				<a href={sectionHref('Overview', 'connect')} class="inline-flex items-center justify-center rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-ink">Connect</a>

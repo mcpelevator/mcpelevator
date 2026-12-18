@@ -27,6 +27,10 @@ class FormField(Model):
     stage: Literal["connection", "policy"] = "connection"
     hint: str = Field(default="", max_length=400)
     dependsOn: Key | None = None
+    # Prefilled on first setup; the administrator can still change it.
+    default: str = Field(default="", max_length=2000)
+    # Rarely needed: the dashboard folds it under "More options".
+    advanced: bool = False
 
 
 Scope = Annotated[str, Field(pattern=r"^[\x21\x23-\x5b\x5d-\x7e]{1,96}$")]
@@ -67,6 +71,9 @@ class Controller(Model):
     hostnameOptionsFrom: Key | None = None
     oauth: OAuthBinding | None = None
     continuationVersion: Literal[1] | None = None
+    # Lets a review name public paths it would leave without the provider's own
+    # sign-in. The host then requires an explicit acknowledgement to approve it.
+    exposureReviewVersion: Literal[1] | None = None
     interval: int = Field(default=60, ge=15, le=3600)
 
     @model_validator(mode="after")
@@ -123,14 +130,15 @@ class Assertion(Model):
         return self
 
 
+Path = Annotated[
+    str,
+    Field(pattern=r"^/(?:[a-z][a-z0-9-]*/)?[sg]/[a-zA-Z0-9_-]+/mcp$", max_length=320),
+]
+
+
 class Endpoint(Model):
     target: Short
-    path: Annotated[
-        str,
-        Field(
-            pattern=r"^/(?:[a-z][a-z0-9-]*/)?[sg]/[a-zA-Z0-9_-]+/mcp$", max_length=320
-        ),
-    ]
+    path: Path
     auth: Literal["bearer", "assertion"]
     assertion: Assertion | None = None
 
@@ -152,3 +160,10 @@ class Outcome(Model):
     recipes: dict[Short, dict] = Field(default_factory=dict, max_length=1024)
     choices: dict[Key, dict[str, Short]] = Field(default_factory=dict)
     outputs: dict[Key, str] = Field(default_factory=dict, max_length=4)
+    exposure: list[Path] = Field(default_factory=list, max_length=512)
+
+    @model_validator(mode="after")
+    def exposure_needs_review(self):
+        if self.exposure and (self.status != "review" or not self.review):
+            raise ValueError("Exposure is only reported on a review")
+        return self

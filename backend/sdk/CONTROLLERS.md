@@ -84,6 +84,28 @@ A controller that needs a durable checkpoint before a non-idempotent create decl
 3. Rediscover the resource and compare the checkpoint against the actual intended change. Dispatch a create only on a matching continuation. A continuation represents a prior worker decision. Any required administrator approval must precede preparing that decision.
 4. After an interruption, an unconsumed continuation can still be delivered. If a dispatch may have taken place, the next worker receives the checkpoint with an empty continuation. Look up the external resource. If discovery is inconclusive, request a fresh decision before preparing another create. Protect one-time credentials using the existing sealed outputs.
 
+## Exposure reviews, version 1
+
+Some changes leave a public endpoint without the provider's own sign-in, for example an exemption from an identity-aware proxy so that a client sending a fixed bearer token can reach the path. A controller that proposes such a change declares `"exposureReviewVersion": 1` on its contribution. Older hosts decline this declaration.
+
+Return the affected paths in `exposure` on the `review` outcome that proposes the change. Each entry must be the canonical path of a selected target, such as `/s/<slug>/mcp`. The host serves those paths only behind its own scoped bearer or assertion check, so the origin stays authenticated whatever the provider does. The host rejects `exposure` on any other status, from an undeclared contribution, or for a path outside the selected targets.
+
+The dashboard lists the full public URLs and asks the administrator to confirm that the provider's sign-in no longer applies. The approval request must carry `"acknowledge": true`, or the host refuses it with 409. Workers need no new adapter, because `exposure` is an ordinary outcome field.
+
+## Menu entries
+
+A controller package can add entries to the dashboard's menus with `ui.menu@1` contributions placed after the controller. A package can declare up to 12, each with a unique `id`. The host renders every entry and owns every action, so a plugin never ships dashboard code.
+
+| Field | Meaning |
+| --- | --- |
+| `menu` | `navigation` adds a link to the sidebar's Instance section, with a badge while the controller needs review, is blocked or is retrying. `server.actions` adds an item to each server's **More** menu. `palette` adds a command palette entry. |
+| `label` | Up to 60 characters. Sorted by `order` (default 0). |
+| `open` | Opens the package's integration panel at `connection`, `policy`, `targets` or `status`. From a server's menu, `targets` also focuses that server's row. |
+| `run` | Runs `sync` or `preview`. Allowed only in `palette`. Approving a review still happens in the panel. |
+| `href` | Opens an `https://` page in a new tab, such as the provider's own console. |
+
+Each entry takes exactly one of `open`, `run` or `href`. Menus are listed only to administrators, only while the package is approved and enabled, and never in plugin recovery mode. Hosts without this point reject the package, so raise the plugin's minimum host when you add menus.
+
 ## OAuth credential bindings, version 1
 
 An independent package can add `oauth` to its controller declaration, add a matching secret form field, and request both credential grants. This example connects an inventory API. Its existing worker reads `credentials["inventoryToken"]` for either connection method.
@@ -116,10 +138,18 @@ A controller can declare an optional `dependsOn` on a text field. Its value is t
  {"key":"project","label":"Project","kind":"text","dependsOn":"workspace"}]
 ```
 
-The dashboard offers credential-first setup for dependent forms with a secret or OAuth binding. Without a credential binding, administrators can enter the hostname and fields immediately or select **Discover resources** to create a hostname-free draft and load choices. A revision-checked PUT with `hostname: null` and empty targets creates a draft for an approved controller. Protected bindings and OAuth use their existing grants. The draft reserves no hostname and does not schedule reconciliation. Saving a hostname activates normal scheduling. An existing hostname reservation cannot be cleared this way.
+The dashboard offers credential-first setup for dependent forms with a secret or OAuth binding. Without a credential binding, opening the integration creates a hostname-free draft and loads choices. A revision-checked PUT with `hostname: null` and empty targets creates a draft for an approved controller. Protected bindings and OAuth use their existing grants. The draft reserves no hostname and does not schedule reconciliation. Saving a hostname activates normal scheduling. An existing hostname reservation cannot be cleared this way.
 
 An administrator can POST `discovery/options` with `{"revision":"<saved revision>","config":{"workspace":"w1"}}`. The host dispatches the existing `discover` action with the draft field values, saved credentials and an empty hostname during initial setup. The worker can return `{"workspace":{"w1":"Research"},"project":{"p3":"Reports"}}` in its existing `choices` mapping. The response contains status, message and choices for this request. Discovery leaves exposure, form edits, approvals and ownership checkpoints unchanged. The host persists a rotated OAuth grant. Changing a parent clears descendant selections before loading new options. Operators can enter IDs manually with restricted credentials.
 
 A controller may also set `hostnameOptionsFrom` to a text field key. Changing that field refreshes discovery and clears an unsaved hostname. Return suggested public hostnames in the reserved `choices.publicHostname` map. Administrators can also enter a new hostname. An existing reservation remains fixed.
+
+The dashboard keeps setup short without extra declarations:
+
+- Pasting a credential connects and loads choices. Discovery runs again whenever a parent changes, so there is no separate discovery button.
+- A field with exactly one discovered choice is selected for the administrator, and its own children load next. An account with one zone and one tunnel needs no selections at all.
+- With `hostnameOptionsFrom`, choosing that field suggests `mcp.` followed by the choice's label as the hostname, unless a hostname was already typed or saved.
+- A field's optional `default` (up to 2,000 characters) fills the form on first setup. It's never applied over a saved value.
+- A field with `"advanced": true` is folded under **More options** in its section, so the fields most people need come first.
 
 Existing controllers without dependencies retain their setup flow and worker signature. Packages declaring dependent fields require a host with this additive capability. Earlier strict manifest parsers reject the new field at review.
