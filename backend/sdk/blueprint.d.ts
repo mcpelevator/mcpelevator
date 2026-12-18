@@ -213,4 +213,6 @@ export interface ControllerOutcome {
   choices?: Record<string, Record<string, string>>;
   recipes?: Record<string, Record<string, unknown>>;
   outputs?: Record<string, string>;
+  /** Paths a review would leave without provider sign-in. Needs exposureReviewVersion: 1. */
+  exposure?: string[];
 }

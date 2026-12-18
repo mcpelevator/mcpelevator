@@ -84,6 +84,14 @@ A controller that needs a durable checkpoint before a non-idempotent create decl
 3. Rediscover the resource and compare the checkpoint against the actual intended change. Dispatch a create only on a matching continuation. A continuation represents a prior worker decision. Any required administrator approval must precede preparing that decision.
 4. After an interruption, an unconsumed continuation can still be delivered. If a dispatch may have taken place, the next worker receives the checkpoint with an empty continuation. Look up the external resource. If discovery is inconclusive, request a fresh decision before preparing another create. Protect one-time credentials using the existing sealed outputs.
 
+## Exposure reviews, version 1
+
+Some changes leave a public endpoint without the provider's own sign-in, for example an exemption from an identity-aware proxy so that a client sending a fixed bearer token can reach the path. A controller that proposes such a change declares `"exposureReviewVersion": 1` on its contribution. Older hosts decline this declaration.
+
+Return the affected paths in `exposure` on the `review` outcome that proposes the change. Each entry must be the canonical path of a selected target, such as `/s/<slug>/mcp`. The host serves those paths only behind its own scoped bearer or assertion check, so the origin stays authenticated whatever the provider does. The host rejects `exposure` on any other status, from an undeclared contribution, or for a path outside the selected targets.
+
+The dashboard lists the full public URLs and asks the administrator to confirm that the provider's sign-in no longer applies. The approval request must carry `"acknowledge": true`, or the host refuses it with 409. Workers need no new adapter, because `exposure` is an ordinary outcome field.
+
 ## OAuth credential bindings, version 1
 
 An independent package can add `oauth` to its controller declaration, add a matching secret form field, and request both credential grants. This example connects an inventory API. Its existing worker reads `credentials["inventoryToken"]` for either connection method.

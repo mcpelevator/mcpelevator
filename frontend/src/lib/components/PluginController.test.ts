@@ -168,3 +168,29 @@ it('discovers and saves dependent fields on first setup without credentials', as
 			config:{workspace:'w1',project:'p3'}, targets:{}, credentials:{}, revision:'r1'}));
 	} finally { await unmount(instance); }
 });
+
+it('requires an explicit acknowledgement before removing provider sign-in', async () => {
+	const panel = {
+		form: {title:'Cloudflare', fields:[], modes:{bypass:'Native bearer outside Access'}},
+		registry:{alpha:{name:'Alpha',path:'/s/alpha/mcp'}}, hostname:'mcp.example.test', revision:'r1',
+		status:'review', message:'Exempt from Access application 42', review:'b'.repeat(64), exposure:['/s/alpha/mcp']
+	};
+	api.request.mockReset().mockResolvedValue(panel);
+	const target = document.createElement('div');
+	document.body.append(target);
+	const instance = mount(PluginController, {target, props:{id:'org.example/cloudflare'}});
+	try {
+		click(target, 'Manage integration');
+		await vi.waitFor(() => expect(target.textContent).toContain('https://mcp.example.test/s/alpha/mcp'));
+		click(target, 'Approve reviewed change');
+		const confirm = Array.from(target.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Approve and remove sign-in')!;
+		expect(target.querySelector('dialog')?.open).toBe(true);
+		expect(confirm.disabled).toBe(true);
+		expect(api.request).not.toHaveBeenCalledWith(expect.stringMatching(/approve$/), expect.anything());
+		target.querySelector<HTMLInputElement>('dialog input[type=checkbox]')!.click();
+		flushSync();
+		confirm.click();
+		await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith('/settings/plugins/org.example/cloudflare/controller/approve',
+			expect.objectContaining({body:JSON.stringify({approval:panel.review, acknowledge:true})})));
+	} finally { await unmount(instance); target.remove(); }
+});
