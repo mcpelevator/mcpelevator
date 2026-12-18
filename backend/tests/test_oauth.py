@@ -2769,6 +2769,65 @@ def test_disconnect_clears_tokens():
             c.delete(f"/api/servers/{sid}", headers=LOOPBACK)
 
 
+def test_disconnect_serves_from_a_bridge_started_after_the_clear(monkeypatch):
+    """A running bridge holds its access token in memory, so the bridge left serving
+    after a disconnect must have started once the token file was empty. A reconcile
+    pass landing while the clear runs must not start one on the old tokens that then
+    outlives the disconnect (issue #564: an activation request no longer bounces a
+    live unit, so only a restart around the clear guarantees this)."""
+    import anyio
+    import anyio.from_thread
+    from types import SimpleNamespace
+
+    with TestClient(app) as c:
+        sid = _create_oauth_server(c)
+        sup = app.state.supervisor
+        store = ServerTokenStorage(sid)
+        started_with_tokens: list[bool] = []
+
+        async def fake_start(server, *, activation_started_at=None):
+            if server.id != sid:
+                return None
+            started_with_tokens.append(store.status()["authenticated"])
+            unit = SimpleNamespace(
+                slug=server.slug, config_hash=server.config_hash, state="running",
+                pid=None, port=None, last_error=None, tools=[], restart_count=0,
+                last_health=None, startup_status=None,
+            )
+
+            async def stop():
+                unit.state = "stopped"
+
+            unit.stop = stop
+            sup.units[server.id] = unit
+            return None
+
+        monkeypatch.setattr(sup, "_try_start", fake_start)
+        clear = ServerTokenStorage.clear
+
+        def clear_while_a_pass_runs(self):
+            anyio.from_thread.run(sup.reconcile_once)  # the sweep landing mid-clear
+            clear(self)
+
+        try:
+            anyio.run(store.set_tokens, OAuthToken(access_token="AT", token_type="Bearer"))
+            c.post(f"/api/servers/{sid}/enable", headers=LOOPBACK).raise_for_status()
+            c.portal.call(sup.reconcile_once)
+            assert started_with_tokens == [True]
+
+            monkeypatch.setattr(ServerTokenStorage, "clear", clear_while_a_pass_runs)
+            r = c.post(f"/api/servers/{sid}/oauth/disconnect", headers=LOOPBACK)
+            assert r.status_code == 200, r.text
+            monkeypatch.setattr(ServerTokenStorage, "clear", clear)
+            c.portal.call(sup.reconcile_once)
+
+            assert started_with_tokens[-1] is False
+            assert sid in sup.units
+        finally:
+            sup.units.pop(sid, None)
+            c.delete(f"/api/servers/{sid}", headers=LOOPBACK)
+
+
 # --------------------------------------------------------------------------- #
 # bridge wiring
 # --------------------------------------------------------------------------- #

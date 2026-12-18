@@ -493,7 +493,7 @@ async def test_reconcile_keeps_sweeping_when_one_teardown_fails(monkeypatch):
 
     unit.stop = always_wedged
     sup.units[wedged_id] = unit
-    sup.request_activation(wedged_id)  # a restart of the wedged one
+    unit.config_hash = "edited"  # a config change bounces the wedged one
 
     async def record_start(server, *, activation_started_at=None):
         started.append(server.id)
@@ -542,7 +542,7 @@ async def test_reconcile_backs_off_repeated_teardown_attempts(monkeypatch):
 
     unit.stop = always_wedged
     sup.units[server_id] = unit
-    sup.request_activation(server_id)
+    unit.config_hash = "edited"  # a config change bounces it
     try:
         await sup.reconcile_once()
         assert len(attempts) == 1
@@ -677,3 +677,97 @@ def test_an_unchanged_runtime_write_skips_the_commit():
         event.remove(get_engine(), "before_cursor_execute", count)
         with Session(get_engine()) as session:
             repo.delete_server(session, sid)
+
+
+class _Lifecycle:
+    """A supervisor whose starts make stand-in units, recording every start and stop."""
+
+    def __init__(self, monkeypatch, state="starting"):
+        self.sup = Supervisor()
+        self.started: list[str] = []
+        self.stopped: list[str] = []
+
+        async def fake_start(server, *, activation_started_at=None):
+            self.started.append(server.id)
+            unit = SimpleNamespace(**vars(_fake_unit(server)))
+            unit.state = state
+
+            async def stop():
+                self.stopped.append(server.id)
+                unit.state = "stopped"
+
+            unit.stop = stop
+            self.sup.units[server.id] = unit
+            return None
+
+        monkeypatch.setattr(self.sup, "_try_start", fake_start)
+
+
+@pytest.fixture
+def enabled_server():
+    with Session(get_engine()) as session:
+        server = service.create_server(
+            session, name="Activated", runner="npx", command="npx", enabled=True
+        )
+    yield server
+    with Session(get_engine()) as session:
+        repo.delete_server(session, server.id)
+
+
+@pytest.mark.parametrize("state", ["starting", "running"])
+async def test_an_activation_request_a_live_unit_already_satisfies_starts_nothing(
+    monkeypatch, enabled_server, state
+):
+    """Issue #564: POST /api/servers commits the enabled row, then queues its activation.
+    A pass that lands between the two starts the server, so the request then finds a
+    unit already starting (or running) on the current config. Restarting it would run
+    the setup script a second time."""
+    life = _Lifecycle(monkeypatch, state=state)
+    sid = enabled_server.id
+    try:
+        await life.sup.reconcile_once()  # the pass that beat the route
+        unit = life.sup.units[sid]
+        life.sup.request_activation(sid)  # the route's request, landing after it
+        await life.sup.reconcile_once()
+
+        assert life.started == [sid]
+        assert life.stopped == []
+        assert life.sup.units[sid] is unit
+        assert life.sup.activation_requested_at(sid) is None
+    finally:
+        life.sup.units.clear()
+
+
+async def test_restart_still_bounces_a_running_unit(monkeypatch, enabled_server):
+    life = _Lifecycle(monkeypatch, state="running")
+    sid = enabled_server.id
+    try:
+        await life.sup.reconcile_once()
+        first = life.sup.units[sid]
+        await life.sup.restart(sid)
+        await life.sup.reconcile_once()
+
+        assert life.started == [sid, sid]
+        assert life.stopped == [sid]
+        assert life.sup.units[sid] is not first
+    finally:
+        life.sup.units.clear()
+
+
+async def test_an_activation_request_still_restarts_a_failed_unit(monkeypatch, enabled_server):
+    life = _Lifecycle(monkeypatch, state="failed")
+    sid = enabled_server.id
+    try:
+        await life.sup.reconcile_once()
+        first = life.sup.units[sid]
+        await life.sup.reconcile_once()  # a failed unit is terminal on its own
+        assert life.started == [sid]
+
+        life.sup.request_activation(sid)
+        await life.sup.reconcile_once()
+
+        assert life.started == [sid, sid]
+        assert life.stopped == [sid]
+        assert life.sup.units[sid] is not first
+    finally:
+        life.sup.units.clear()

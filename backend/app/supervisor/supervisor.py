@@ -822,7 +822,11 @@ class Supervisor:
             if unit is None:
                 start_error = await self._try_start(server, activation_started_at=requested_at)
             elif (
-                requested_at is not None
+                # A unit already starting or running on this config has satisfied the
+                # request: an earlier pass started it before the request landed (the
+                # create/enable routes commit the row first, issue #564), and bouncing
+                # it would run its setup twice. Restart stops the unit before queueing.
+                (requested_at is not None and unit.state not in ("starting", "running"))
                 # A quarantined unit (its ``stop()`` raised, so it was put back) is
                 # desired-but-unreachable: retry the teardown here, since nothing else
                 # in this sweep looks at a unit whose config still matches.
