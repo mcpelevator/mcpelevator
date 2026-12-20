@@ -53,6 +53,10 @@ def test_off_host_summary_requires_control_auth_and_only_counts_visible_servers(
             assert summary["token_count"] >= 2
             assert summary["no_auth"] >= 1
             assert summary["group_count"] == 1
+            # Registered servers other than the built-in control MCP (what-is-new notices).
+            assert summary["server_count"] == len(
+                [s for s in client.get("/api/servers", headers=admin).json() if s["runner"] != "mcpelevator"]
+            ) >= 1
             scoped = client.get(path, headers=member)
             assert scoped.json() == {"off_host_allowed": True, "no_auth": 0, "attention": 0, "token_count": 1}
             assert "no-store" in scoped.headers["Cache-Control"]

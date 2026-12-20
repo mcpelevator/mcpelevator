@@ -491,9 +491,11 @@ async def shell_summary(
     if principal.is_admin and repo.setting_get(session, FIRST_CLIENT_PENDING, False):
         setup = {"server_id": None, "started": False}
     setup_rank = None
-    attention = no_auth = 0
+    attention = no_auth = server_count = 0
     for server in policy.visible_servers(principal, repo.list_servers(session)):
         state, _, _, _, _, startup = _observed_state(server, request.app.state.supervisor, session)
+        if server.runner != BUILTIN_RUNNER:
+            server_count += 1
         if setup is not None and server.runner != BUILTIN_RUNNER:
             started = state in ("running", "idle") and startup is None
             # Prefer a connectable transport, then a Server already serving it.
@@ -510,6 +512,7 @@ async def shell_summary(
         if setup is not None:
             summary["first_client_setup"] = setup
         summary["group_count"] = len(group_registry.read(session))
+        summary["server_count"] = server_count
         summary["user_count"] = session.exec(select(func.count()).select_from(User)).one()
     token_count = select(func.count()).select_from(Token)
     if not principal.is_admin:
