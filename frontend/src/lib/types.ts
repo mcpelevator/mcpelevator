@@ -761,6 +761,8 @@ export interface ShellSummary {
 	no_auth: number;
 	/** Number of registered groups, available to admins. */
 	group_count?: number;
+	/** Number of registered servers (built-in control MCP excluded), available to admins. */
+	server_count?: number;
 }
 
 /** Shape of GET /api/auth/status — the SPA polls this to decide whether to show login. */

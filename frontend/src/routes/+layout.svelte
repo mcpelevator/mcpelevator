@@ -52,9 +52,11 @@
 	let summaryRevision = $state(0);
 	const firstClient = new FirstClientProgress(() => auth?.user?.role === 'admin' ? summary?.first_client_setup : undefined);
 	const setupProgress = $derived(firstClient.progress);
-	// Tell admins of an instance that already has a server about parking, once.
+	// Tell admins of an instance that already has servers about parking, once. Not during
+	// first-client onboarding: that instance is new, not upgraded.
 	let parkSeen = $state(parkAnnouncementSeen());
-	const showParkAnnouncement = $derived(!parkSeen && auth?.user?.role === 'admin' && Boolean(summary?.first_client_setup?.server_id));
+	const showParkAnnouncement = $derived(!parkSeen && auth?.user?.role === 'admin'
+		&& (summary?.server_count ?? 0) > 0 && !summary?.first_client_setup);
 	const homeViewer = $derived(auth?.user ? JSON.stringify([auth.user.id, auth.user.role]) : null);
 	const pendingServerActions = $derived(homeViewer ? new SvelteSet<string>() : undefined);
 	setConsole({
