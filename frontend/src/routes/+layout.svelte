@@ -20,6 +20,7 @@
 	import UserMenu from '#lib/components/UserMenu.svelte';
 	import Logo from '#lib/components/Logo.svelte';
 	import Toast from '#lib/components/Toast.svelte';
+	import ParkAnnouncement, { parkAnnouncementSeen } from '#lib/components/ParkAnnouncement.svelte';
 	import { toast, dismissToast, flashToast } from '#lib/toast.svelte.js';
 
 	let { children } = $props();
@@ -51,6 +52,9 @@
 	let summaryRevision = $state(0);
 	const firstClient = new FirstClientProgress(() => auth?.user?.role === 'admin' ? summary?.first_client_setup : undefined);
 	const setupProgress = $derived(firstClient.progress);
+	// Tell admins of an instance that already has a server about parking, once.
+	let parkSeen = $state(parkAnnouncementSeen());
+	const showParkAnnouncement = $derived(!parkSeen && auth?.user?.role === 'admin' && Boolean(summary?.first_client_setup?.server_id));
 	const homeViewer = $derived(auth?.user ? JSON.stringify([auth.user.id, auth.user.role]) : null);
 	const pendingServerActions = $derived(homeViewer ? new SvelteSet<string>() : undefined);
 	setConsole({
@@ -276,6 +280,8 @@
 		</div>
 	</footer>
 </div>
+
+{#if showParkAnnouncement && inConsole}<ParkAnnouncement onclose={() => { parkSeen = true; }} />{/if}
 
 {#if toast.current}
 	<div
