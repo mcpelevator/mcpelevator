@@ -78,6 +78,7 @@ from app.bridge.host import (
     _is_modern,
     _ModernTurns,
     _TurnAwareProxyClient,
+    UPSTREAM_META_KEY,
     represents,
 )
 from app.account_setup.runtime import profile_key
@@ -394,6 +395,7 @@ class GroupHub:
                 aliases = {s.id: _member_aliases(s) for s in rows}
                 builtin = {s.id for s in rows if s.runner == BUILTIN_RUNNER}
                 slugs = {s.id: s.slug for s in rows}
+                policed = {s.id for s in rows if s.tool_policies}
                 cached = {
                     r.server_id: tuple(r.tools or [])
                     for r in session.exec(select(ServerRuntime))
@@ -435,12 +437,14 @@ class GroupHub:
                 # from the cache its last start probed, so a caller can still name one;
                 # calling it wakes that member alone (wake_for). A starting activation
                 # clears the cache, so one being woken keeps what it was listed with.
-                # A personal-account member is left out: its catalog is the owner's,
-                # checked per request by its transport, which a cached list skips.
+                # Left out, and so absent while idle as before: a personal-account
+                # member, whose catalog is the owner's, checked per request by its
+                # transport; and one under tool policies, whose approval the live
+                # bridge checks per request (PolicyBarrier). A cached list skips both.
                 sleeping = []
                 for sid in member_ids or []:
                     if (
-                        sid in running_ids or sid in personal
+                        sid in running_ids or sid in personal or sid in policed
                         or not (is_idle(sid) or sid in self._waking)
                         or not _mountable(servers.get(sid), default)
                     ):
@@ -485,7 +489,8 @@ class GroupHub:
                 )
                 key |= frozenset(("personal", sid) for sid in personal.intersection(mounted.values()))
                 key |= frozenset(
-                    ("idle", sid, slug, _digest(tools)) for sid, slug, tools in sleeping
+                    ("idle", sid, slug, _digest(tools), aliases.get(sid, ()))
+                    for sid, slug, tools in sleeping
                 )
                 current = self._instances.get(name)
                 if current is not None and current.key == key:
@@ -669,7 +674,11 @@ class GroupHub:
             members_provider.add_provider(proxy, namespace=slug)
         for server_id, slug, tools in sorted(sleeping):
             members_provider.add_provider(
-                _idle_member(slug, tools, partial(self._wake_one, server_id)), namespace=slug
+                _idle_member(
+                    slug, tools, partial(self._wake_one, server_id),
+                    (aliases or {}).get(server_id, ()),
+                ),
+                namespace=slug,
             )
         self._install(instance, members_provider)
         instance.skills.members = content_members
@@ -928,6 +937,13 @@ class _IdleTool(Tool):
             # Kept so discovery while idle states the same call contract (a tool that
             # requires a task must be called as one).
             execution=ToolExecution.model_validate(execution) if execution else None,
+            # A renamed tool's identity, which the member's aliases resolve against
+            # (_MemberAliases, through represents()).
+            meta=(
+                {UPSTREAM_META_KEY: {"name": summary["upstream_name"]}}
+                if isinstance(summary.get("upstream_name"), str)
+                else None
+            ),
         )
         self._slug = slug
         self._wake = wake
@@ -940,8 +956,14 @@ class _IdleTool(Tool):
         )
 
 
-def _idle_member(slug: str, tools: tuple, wake: Callable[[], None]) -> FastMCP:
+def _idle_member(
+    slug: str, tools: tuple, wake: Callable[[], None], aliases: tuple = ()
+) -> FastMCP:
     server = FastMCP(slug)
+    if aliases:
+        # Unlisted, as on the running member, but a call by alias still reaches the
+        # tool it names, and so the wake.
+        server.add_transform(_MemberAliases(aliases))
     for summary in tools:
         if isinstance(summary, dict) and isinstance(summary.get("name"), str):
             try:

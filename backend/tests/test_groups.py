@@ -2101,3 +2101,45 @@ async def test_a_cached_tool_keeps_its_task_requirement(clean_settings):
         await hub.close()
         with Session(get_engine()) as session:
             repo.delete_server(session, sleepy.id)
+
+
+async def test_an_idle_member_answers_its_aliases_and_hides_policed_catalogs(clean_settings):
+    """A call by alias reaches the cached tool it names (and so the wake), without the
+    alias being listed; a member under tool policies isn't listed from its cache."""
+    with Session(get_engine()) as session:
+        sleepy = _mk_server(session, "Sleepy One")
+        policed = _mk_server(session, "Policed One")
+        row = repo.get_server(session, sleepy.id)
+        row.tool_overrides = {"world": {"name": "planet", "aliases": ["globe"]}}
+        repo.save_server(session, row)
+        row = repo.get_server(session, policed.id)
+        row.tool_policies = [{"policy": "p", "revision": 1}]
+        repo.save_server(session, row)
+    _cache_tools(sleepy.id, "planet", upstream_name="world")
+    _cache_tools(policed.id, "secret")
+    _write_groups({"all": "*"})
+    woken = []
+    sup = SimpleNamespace(
+        running_endpoints=lambda: [], request_started=lambda _: None,
+        request_finished=lambda _: None, is_idle=lambda _: True,
+        wake=woken.append, unit=lambda _: None,
+    )
+    hub = _hub_for({})
+    try:
+        await hub.sync(sup)
+        assert hub._sleeping["all"] == {"sleepy-one": sleepy.id}
+        app = hub.app_for("all")
+        assert await _list_tool_names(app) == ["sleepy-one_planet"]
+        _, session_id = await _rpc(app, "initialize", _INIT_PARAMS)
+        payload, _ = await _rpc(
+            app, "tools/call", {"name": "sleepy-one_globe", "arguments": {}},
+            session_id=session_id,
+        )
+        assert payload["result"]["isError"]
+        assert "call sleepy-one_planet again" in payload["result"]["content"][0]["text"]
+        assert woken == [sleepy.id]
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            for s in (sleepy, policed):
+                repo.delete_server(session, s.id)
