@@ -564,9 +564,9 @@ def build(app: FastAPI) -> "_Gate":
         Changing it doesn't restart anything, so it's safe over this connection.
         ``idle_timeout_s`` (null = the global default, 0 = never idle) stops an unused
         server (see create_server: an open /s session keeps it up, and a health check
-        warms it up on the wake); on a group member that also takes it out of every group
-        it belongs to until a direct /s request wakes it, since group traffic doesn't wake
-        it. The response's ``warnings`` says so when that applies. ``idle_mode`` (null = the
+        warms it up on the wake). An idle group member stays in its groups: they list its
+        tools from its last start, and a group call to one of them wakes that member
+        alone. ``idle_mode`` (null = the
         global default) picks what going idle does: "stop" ends the processes, "park"
         freezes the whole tree with its memory written to disk and resumes the same
         processes on the next request (falling back to stop where the host can't park,
@@ -733,12 +733,9 @@ def build(app: FastAPI) -> "_Gate":
         """Every group with its members ("*" or server ids) and its /g/<name>/mcp URL.
         ``member_status`` lists each resolved member with its slug, name, ``enabled``,
         live ``state`` and ``mounted`` (whether the group serves its tools right now: a
-        disabled, idle, stopped or failed member is listed but not mounted).
-        ``idle_members`` are enabled members that are idle right now, so missing from the
-        group's tools: group traffic never wakes them, only a direct /s/<slug>/mcp request
-        does. ``idle_timeout_members`` have an idle timeout (their own or the global
-        default) and leave the group each time they go idle; idle_timeout_s 0 on a member
-        keeps it in."""
+        disabled, stopped or failed member is listed but not mounted). An idle member is
+        mounted: the group lists its tools from its last start, and a call to one wakes
+        that member alone (listing and other members' calls don't)."""
         return await api("GET", "/api/groups")
 
     @mcp.tool(annotations=_WRITE)

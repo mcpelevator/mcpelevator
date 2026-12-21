@@ -774,13 +774,6 @@ class GroupInfo(BaseModel):
     members: GroupMembers
     # read-only, derived: the copyable /g/<name>/mcp URL
     url: str
-    # read-only, derived (issue #548): enabled members that are idle right now, so not
-    # mounted in this group's bundle. /g traffic doesn't wake them (ADR-0002); a direct
-    # /s/<slug> request does.
-    idle_members: list[str] = []
-    # read-only, derived: enabled members with an idle timeout (their own or the global
-    # default), which leave this group's bundle each time they go idle.
-    idle_timeout_members: list[str] = []
     # read-only, derived (issue #552): every resolved member (a "*" group's included),
     # in member order, with its name and state, so a client needn't join against the
     # server list to learn what a group actually serves.

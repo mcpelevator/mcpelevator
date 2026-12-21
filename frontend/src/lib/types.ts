@@ -693,12 +693,6 @@ export interface GroupInfo {
 	members: GroupMembers;
 	/** Read-only, derived by the backend: the copyable /g/<name>/mcp URL. */
 	url: string;
-	/** Issue #548: enabled members idle right now, so missing from this group's tools
-	 * (group traffic doesn't wake them). Absent on an older backend. */
-	idle_members?: string[];
-	/** Enabled members with an idle timeout (their own or the global default): each
-	 * leaves this group whenever it goes idle. Absent on an older backend. */
-	idle_timeout_members?: string[];
 	/** Issue #552: every resolved member with its name, live state and whether this
 	 * group serves its tools right now. Absent on an older backend. */
 	member_status?: GroupMemberStatus[];

@@ -39,6 +39,8 @@ resync, app shutdown).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import weakref
 from contextlib import ExitStack, asynccontextmanager
@@ -46,6 +48,8 @@ from functools import partial
 from typing import Callable, Optional
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.tools import Tool, ToolResult
 from fastmcp.server.middleware import Middleware
 from mcp.server.subscriptions import (
     InMemorySubscriptionBus,
@@ -61,7 +65,7 @@ from fastmcp.server.providers.aggregate import AggregateProvider
 from fastmcp.server.providers.proxy import ProxyClient
 from fastmcp.server.transforms import Transform
 from fastmcp.skills import SkillsClientExtension
-from sqlmodel import Session
+from sqlmodel import Session, select
 from starlette.types import ASGIApp
 
 # Reuse the bridge's tolerant roots handler: an upstream may ask its client (here,
@@ -78,11 +82,12 @@ from app.bridge.host import (
 from app.account_setup.runtime import profile_key
 from app.bridge.tasks import TaskRelay, request_state_security
 from app.db import get_engine, repo
-from app.db.models import BUILTIN_RUNNER, Server
+from app.db.models import BUILTIN_RUNNER, Server, ServerRuntime
 from app.groups import registry
 from app.groups.content import ContentReads, GroupSkills, MemberLinks
 from app.outcomes.member import MemberTransport
 from app.registry import settings as runtime_settings
+from app.usage.attribution import split_namespaced
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +262,25 @@ class _Instance:
         self.members = members or {}
 
 
+_WAKE_POLL_S = 0.05
+
+
+def _mountable(row: tuple[bool, str] | None, default: str) -> bool:
+    """Whether a member with ``(mcp_http, auth_provider)`` belongs in a group's bundle
+    when the instance's default provider is ``default``."""
+    if row is None:
+        return False
+    mcp_http, effective = row
+    if not mcp_http:
+        return False
+    if effective == "inherit":
+        effective = default
+    # Anti-downgrade: a protected member must use the group's provider. Bearer and OAuth
+    # are incomparable credential systems; authenticating with one must not bypass a
+    # member protected by the other. An open member is safe behind any group provider.
+    return effective == "none" or effective == default
+
+
 class GroupHub:
     """Builds and hot-swaps one FastMCP app per registry group from live supervisor
     state."""
@@ -279,6 +303,9 @@ class GroupHub:
         self._request_state = request_state_security()
         self._parked: dict[str, dict] = {}
         self._supervisor = None  # set by sync(); holds a parked turn's members awake
+        # Per group, ``{slug: server_id}`` for the idle members the bundle lists from
+        # their cached tools (see _IdleTool), so a call can wake the one it names.
+        self._sleeping: dict[str, dict[str, str]] = {}
 
     def app_for(self, name: str) -> Optional[ASGIApp]:
         """The group's current Streamable-HTTP ASGI app, or ``None`` (not yet built —
@@ -301,6 +328,13 @@ class GroupHub:
         registered server on each group call, synchronously, on the event loop."""
         instance = self._instances.get(name)
         return dict(instance.members) if instance is not None else {}
+
+    def served_members(self, name: str) -> set[str]:
+        """Server ids whose tools group ``name`` lists now: its mounted members, plus
+        the idle ones it lists from their cache (a call to one wakes it)."""
+        return set(self.mounted_members(name).values()) | set(
+            self._sleeping.get(name, {}).values()
+        )
 
     def mounted_slugs(self, name: str) -> set[str]:
         """Just the slugs of :meth:`mounted_members`."""
@@ -352,6 +386,13 @@ class GroupHub:
                 personal = {s.id for s in rows if profile_key(s)}
                 aliases = {s.id: _member_aliases(s) for s in rows}
                 builtin = {s.id for s in rows if s.runner == BUILTIN_RUNNER}
+                slugs = {s.id: s.slug for s in rows}
+                is_idle = getattr(supervisor, "is_idle", None)
+                cached = {
+                    r.server_id: list(r.tools or [])
+                    for r in session.exec(select(ServerRuntime))
+                    if is_idle is not None and is_idle(r.server_id)
+                }
 
             running = supervisor.running_endpoints()
             processes = {sid: self._live_process(sid) for sid, *_ in running}
@@ -360,26 +401,28 @@ class GroupHub:
                 if name not in groups:  # group removed from the registry
                     await self._teardown(name)
 
+            for name in list(self._sleeping):
+                if name not in groups:
+                    del self._sleeping[name]
+            running_ids = {server_id for server_id, *_ in running}
             for name, member_ids in groups.items():
                 entries: list[tuple[str, str, str, int]] = []
                 mounted: dict[str, str] = {}
                 members = set(member_ids or [])
+                # An idle member is out of the running set, but its tools stay listed
+                # from the cache its last start probed, so a caller can still name one;
+                # calling it wakes that member alone (wake_for).
+                sleeping = [
+                    (sid, slugs[sid], tuple(cached[sid]))
+                    for sid in member_ids or []
+                    if sid in cached and sid not in running_ids
+                    and _mountable(servers.get(sid), default)
+                ]
+                self._sleeping[name] = {slug: sid for sid, slug, _ in sleeping}
                 for server_id, slug, host, port in running:
                     if server_id not in members:
                         continue
-                    row = servers.get(server_id)
-                    if row is None:
-                        continue
-                    mcp_http, effective = row
-                    if not mcp_http:
-                        continue
-                    if effective == "inherit":
-                        effective = default
-                    # Anti-downgrade: a protected member must use the group's provider.
-                    # Bearer and OAuth are incomparable credential systems; authenticating
-                    # with one must not bypass a member protected by the other. An open
-                    # member is safe behind any group provider.
-                    if effective != "none" and effective != default:
+                    if not _mountable(servers.get(server_id), default):
                         continue
                     # The entry carries the server ID, so the topology key below
                     # does too. Ports are runtime, not identity, and the allocator
@@ -410,11 +453,17 @@ class GroupHub:
                     if processes[sid] is not None
                 )
                 key |= frozenset(("personal", sid) for sid in personal.intersection(mounted.values()))
+                key |= frozenset(
+                    ("idle", sid, slug, _digest(tools)) for sid, slug, tools in sleeping
+                )
                 current = self._instances.get(name)
                 if current is not None and current.key == key:
                     continue  # topology unchanged — keep the live instance
                 try:
-                    await self._swap(name, entries, key, processes, mounted, builtin, aliases, owners)
+                    await self._swap(
+                        name, entries, key, processes, mounted, builtin, aliases, owners,
+                        sleeping=sleeping,
+                    )
                 except Exception:
                     # Isolate per group: one group's build/start failure must not abort the
                     # whole pass and starve every group after it in iteration order (the
@@ -426,6 +475,44 @@ class GroupHub:
                     # converge this pass; the reconciler retries the failed one next pass.
                     logger.exception("group %r sync error", name)
                     await self._teardown(name)
+
+    async def wake_for(self, name: str, tools: list[str], supervisor, timeout: float) -> bool:
+        """Wake the idle members of group ``name`` that own ``tools`` (namespaced tool
+        names a request calls) and hold until they are mounted. Only those members: a
+        call to one tool must not start the rest of the group.
+
+        Waits until each is running or has failed, bounded by ``timeout``, then
+        remounts so the request is served by the member it woke. False when the
+        request calls no idle member's tool, so the caller can skip re-reading the
+        bundle."""
+        sleeping = self._sleeping.get(name)
+        if not sleeping or not tools:
+            return False
+        slugs = set(sleeping) | set(self.mounted_members(name))
+        targets: set[str] = set()
+        for tool in tools:
+            hit = split_namespaced(tool, slugs)
+            if hit is not None and hit[0] in sleeping:
+                targets.add(sleeping[hit[0]])
+        if not targets:
+            return False
+        for server_id in targets:
+            supervisor.wake(server_id)  # False when another request already woke it
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        pending = set(targets)
+        while pending and loop.time() < deadline:
+            for server_id in list(pending):
+                unit = supervisor.unit(server_id)
+                if unit is not None and (
+                    unit.state == "running"
+                    or (unit.state == "failed" and unit.startup_status is None)
+                ):
+                    pending.discard(server_id)
+            if pending:
+                await asyncio.sleep(_WAKE_POLL_S)
+        await self.sync(supervisor)
+        return True
 
     def _make_proxy(
         self,
@@ -485,8 +572,10 @@ class GroupHub:
         forward: set[str] | None = None,
         aliases: dict[str, tuple] | None = None,
         owners: dict[str, tuple[str | None, int]] | None = None,
+        sleeping: list[tuple[str, str, tuple]] = (),
     ) -> None:
-        """Bring group ``name`` to ``entries``: build its instance if there's none, then
+        """Bring group ``name`` to ``entries`` (and the idle members in ``sleeping``,
+        listed from their cached tools): build its instance if there's none, then
         install the new membership in it, in place."""
         parked = self._parked.setdefault(name, _ParkedTurns())
         # A parked request may only resume if every member it reached is still in the
@@ -534,12 +623,20 @@ class GroupHub:
             )
             proxy.add_middleware(MemberLinks(instance.skills, server_id, member.activation))
             members_provider.add_provider(proxy, namespace=slug)
+        for server_id, slug, tools in sorted(sleeping):
+            members_provider.add_provider(
+                _idle_member(slug, tools, partial(self._wake_one, server_id)), namespace=slug
+            )
         self._install(instance, members_provider)
         instance.skills.members = content_members
         instance.key = key
         instance.members = members or {}
         if not fresh:
             await self._announce(instance)
+
+    def _wake_one(self, server_id: str) -> None:
+        if self._supervisor is not None:
+            self._supervisor.wake(server_id)
 
     def _hold(self, members: set[str]) -> Callable[[], None]:
         """Keep ``members`` in flight while a turn that reached them is parked, so the
@@ -608,7 +705,6 @@ class GroupHub:
             TaskRelay(_CURRENT_TURN.get, project_member_result=skills.project_member_result)
         )
         from app.bridge.published_jobs import ComparisonScope
-        from app.usage.attribution import split_namespaced
 
         def published(tool):
             hit = split_namespaced(tool, self.mounted_members(name))
@@ -763,3 +859,45 @@ class _MemberAliases(Transform):
             if listed is not None and represents(listed, tool):
                 return listed
         return None
+
+
+def _digest(tools: tuple) -> str:
+    """A cached tool list's identity, for the topology key."""
+    return hashlib.sha256(json.dumps(tools, sort_keys=True, default=str).encode()).hexdigest()
+
+
+class _IdleTool(Tool):
+    """An idle member's tool, listed from the cache its last start probed.
+
+    The dispatcher wakes the member a call names before the call reaches the bundle
+    (GroupHub.wake_for), so this only answers when that didn't happen in time: the
+    wake timed out, or the body was too large to read. It wakes the member and asks
+    the caller to try again."""
+
+    def __init__(self, summary: dict, slug: str, wake: Callable[[], None]) -> None:
+        schema = summary.get("input_schema") or {}
+        super().__init__(
+            name=summary["name"],
+            description=summary.get("description") or None,
+            parameters=schema if schema.get("type") == "object" else {"type": "object", "properties": {}},
+        )
+        self._slug = slug
+        self._wake = wake
+
+    async def run(self, arguments: dict) -> ToolResult:
+        self._wake()
+        raise ToolError(
+            f"{self._slug} was idle and is starting up; call {self._slug}_{self.name} again"
+            " in a moment"
+        )
+
+
+def _idle_member(slug: str, tools: tuple, wake: Callable[[], None]) -> FastMCP:
+    server = FastMCP(slug)
+    for summary in tools:
+        if isinstance(summary, dict) and isinstance(summary.get("name"), str):
+            try:
+                server.add_tool(_IdleTool(summary, slug, wake))
+            except Exception:  # a cached entry FastMCP won't take: leave it out
+                logger.debug("group: skipped cached tool %r of %s", summary.get("name"), slug)
+    return server

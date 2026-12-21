@@ -18,6 +18,7 @@
 		parseQuery,
 		serializeQuery,
 		sortServers,
+		sortsDescending,
 		type ServerQuery,
 		type SortKey,
 		type StateFilter
@@ -104,7 +105,12 @@
 	});
 
 	const visible = $derived(
-		sortServers(filterServers(servers, effective, me?.id ?? null), query.sort, weeklyCalls ?? {})
+		sortServers(
+			filterServers(servers, effective, me?.id ?? null),
+			query.sort,
+			{ weekly: weeklyCalls ?? {}, daily: dailyCalls },
+			query.reverse
+		)
 	);
 	const scope = $derived(me ? JSON.stringify([me.id, me.role]) : null);
 	const selectable = $derived(visible.filter((server) =>
@@ -259,10 +265,30 @@
 	const SORT_LABEL: Record<SortKey, string> = {
 		name: 'Name',
 		state: 'State, problems first',
+		runner: 'Runner',
 		tools: 'Tool count',
+		memory: 'Memory',
+		calls: 'Calls, last 24h',
+		auth: 'Auth',
 		added: 'Recently added',
 		used: 'Most used (7 days)'
 	};
+	// The table's sortable columns, in column order. A click sorts by the column; a
+	// second click on the same column reverses it.
+	const COLUMNS: { key: SortKey; label: string }[] = [
+		{ key: 'name', label: 'Server' },
+		{ key: 'state', label: 'State' },
+		{ key: 'runner', label: 'Runner' },
+		{ key: 'tools', label: 'Tools' },
+		{ key: 'memory', label: 'Memory' },
+		{ key: 'calls', label: 'Calls · 24h' },
+		{ key: 'auth', label: 'Auth' }
+	];
+	const descending = $derived(sortsDescending(query));
+
+	function sortBy(key: SortKey) {
+		setQuery(query.sort === key ? { reverse: !query.reverse } : { sort: key, reverse: false });
+	}
 
 	function setQuery(next: Partial<ServerQuery>) {
 		const url = `${page.url.pathname}${serializeQuery({ ...query, q: search, ...next })}`;
@@ -600,7 +626,7 @@
 					<select
 						id="server-sort"
 						value={query.sort}
-						onchange={(e) => setQuery({ sort: e.currentTarget.value as SortKey })}
+						onchange={(e) => setQuery({ sort: e.currentTarget.value as SortKey, reverse: false })}
 						class="min-w-0 flex-1 rounded-lg border border-[var(--color-line)] bg-[var(--color-surface-2)] px-3 py-2 text-sm text-[var(--color-ink)] transition focus:border-[var(--color-line-strong)] sm:flex-none"
 					>
 						{#each Object.entries(SORT_LABEL) as [value, label] (value)}
@@ -740,13 +766,33 @@
 				<table aria-label="Servers" class="w-full border-collapse text-left">
 					<thead>
 						<tr>
-							<th scope="col">Server</th>
-							<th scope="col">State</th>
-							<th scope="col">Runner</th>
-							<th scope="col">Tools</th>
-							<th scope="col">Memory</th>
-							<th scope="col">Calls · 24h</th>
-							<th scope="col">Auth</th>
+							{#each COLUMNS as column (column.key)}
+								{@const active = query.sort === column.key}
+								<th
+									scope="col"
+									aria-sort={active ? (descending ? 'descending' : 'ascending') : undefined}
+								>
+									<button
+										type="button"
+										class="sort-header"
+										class:active
+										onclick={() => sortBy(column.key)}
+									>
+										{column.label}
+										<svg
+											class="size-3 shrink-0"
+											class:invisible={!active}
+											viewBox="0 0 12 12"
+											fill="none"
+											stroke="currentColor"
+											stroke-width="1.5"
+											aria-hidden="true"
+										>
+											<path d={active && descending ? 'M3 4.5 6 7.5 9 4.5' : 'M3 7.5 6 4.5 9 7.5'} />
+										</svg>
+									</button>
+								</th>
+							{/each}
 							<th scope="col" class="text-right">Actions</th>
 						</tr>
 					</thead>
@@ -803,6 +849,11 @@
 	th { padding: 0.65rem 0.5rem; font-size: 0.75rem; color: var(--color-ink-muted); font-weight: 600; }
 	th:first-child { padding-inline-start: 1rem; }
 	th:last-child { padding-inline-end: 1rem; }
+	.sort-header {
+		display: inline-flex; align-items: center; gap: 0.25rem; white-space: nowrap;
+		font: inherit; color: inherit; border-radius: 0.25rem;
+	}
+	.sort-header:hover, .sort-header.active { color: var(--color-ink); }
 	@container servers (max-width: 54rem) {
 		table, tbody { display: block; }
 		thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

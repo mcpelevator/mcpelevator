@@ -1149,11 +1149,11 @@ def test_route_holds_its_instance_while_the_body_is_read(clean_settings, monkeyp
     with TestClient(create_app()) as client:
         _stub_group(client, "team", inner=old)
 
-        async def swap_while_reading(request, receive, mounted):
+        async def swap_while_reading(request, receive):
             held.append(old.active)  # a retire would wait on old.idle here
-            return receive
+            return None, receive
 
-        monkeypatch.setattr(route, "_record_group_usage", swap_while_reading)
+        monkeypatch.setattr(route, "_read_body", swap_while_reading)
         r = client.post("/g/team/mcp", headers=LOOPBACK, json={})
         assert r.json() == {"app": "old"} and held == [1]
         assert old.active == 0 and old.idle.is_set()
@@ -1833,3 +1833,173 @@ async def test_a_member_alias_never_reaches_a_tool_renamed_onto_its_sources_name
         return genuine if name == "b" else None
 
     assert await transform.get_tool("old_b", call_genuine) is genuine
+
+
+# --- waking idle members ------------------------------------------------------- #
+
+
+def _waking_supervisor(running: list, idle: dict) -> SimpleNamespace:
+    """Fake supervisor whose ``wake`` moves an idle member into ``running``, the way a
+    resumed park or a fresh activation would once it is ready."""
+
+    def wake(server_id: str) -> bool:
+        member = idle.pop(server_id, None)
+        if member is None:
+            return False
+        running.append(member)
+        return True
+
+    def unit(server_id: str):
+        for i, s in enumerate(running):
+            if s.id == server_id:
+                return SimpleNamespace(
+                    state="running", startup_status=None,
+                    slug=s.slug, host=f"up-{s.slug}", port=49000 + i,
+                )
+        return None
+
+    return SimpleNamespace(
+        running_endpoints=lambda: [
+            (s.id, s.slug, f"up-{s.slug}", 49000 + i) for i, s in enumerate(running)
+        ],
+        request_started=lambda _: None,
+        request_finished=lambda _: None,
+        wake=wake,
+        unit=unit,
+        is_idle=lambda server_id: server_id in idle,
+    )
+
+
+def _cache_tools(server_id: str, *names: str) -> None:
+    """The tool cache an idle member's runtime row keeps from its last start."""
+    with Session(get_engine()) as session:
+        repo.upsert_runtime(
+            session, server_id, state="idle",
+            tools=[
+                {"name": n, "description": f"cached {n}",
+                 "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}
+                for n in names
+            ],
+        )
+
+
+async def test_a_call_wakes_only_the_idle_member_that_owns_the_tool(clean_settings):
+    """An idle member stays in its groups: its tools are listed from its cache, so a
+    listing wakes nothing, and a call wakes the one member it names, not the group."""
+    with Session(get_engine()) as session:
+        awake = _mk_server(session, "Awake One")
+        sleepy = _mk_server(session, "Sleepy One")
+        other = _mk_server(session, "Other One")
+        locked = _mk_server(session, "Locked One", auth_provider="bearer")
+    for server, tool in ((sleepy, "world"), (other, "there"), (locked, "secret")):
+        _cache_tools(server.id, tool)
+    _write_groups({"all": "*"}, default_auth_provider="none")
+    running = [awake]
+    idle = {sleepy.id: sleepy, other.id: other, locked.id: locked}
+    sup = _waking_supervisor(running, idle)
+    hub = _hub_for({"up-awake-one": _make_upstream("a", "hello"),
+                    "up-sleepy-one": _make_upstream("s", "world"),
+                    "up-other-one": _make_upstream("o", "there")})
+    try:
+        await hub.sync(sup)
+        # Listed while idle (a member the group would exclude anyway isn't).
+        assert await _list_tool_names(hub.app_for("all")) == [
+            "awake-one_hello", "other-one_there", "sleepy-one_world",
+        ]
+        assert set(idle) == {sleepy.id, other.id, locked.id}
+        # A call to a running member wakes nothing.
+        assert not await hub.wake_for("all", ["awake-one_hello"], sup, timeout=5)
+
+        assert await hub.wake_for("all", ["sleepy-one_world"], sup, timeout=5)
+
+        assert set(idle) == {other.id, locked.id}
+        assert hub.mounted_members("all") == {"awake-one": awake.id, "sleepy-one": sleepy.id}
+        app = hub.app_for("all")
+        _, session_id = await _rpc(app, "initialize", _INIT_PARAMS)
+        payload, _ = await _rpc(
+            app, "tools/call", {"name": "sleepy-one_world", "arguments": {"q": "x"}},
+            session_id=session_id,
+        )
+        assert payload["result"]["content"][0]["text"] == "s:x", payload
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            for s in (awake, sleepy, other, locked):
+                repo.delete_server(session, s.id)
+
+
+async def test_a_cached_tool_that_could_not_wake_in_time_asks_for_a_retry(clean_settings):
+    with Session(get_engine()) as session:
+        sleepy = _mk_server(session, "Sleepy One")
+    _cache_tools(sleepy.id, "world")
+    _write_groups({"all": "*"})
+    woken = []
+    sup = SimpleNamespace(
+        running_endpoints=lambda: [],
+        request_started=lambda _: None,
+        request_finished=lambda _: None,
+        is_idle=lambda sid: sid == sleepy.id,
+        wake=woken.append,
+        unit=lambda _: None,
+    )
+    hub = _hub_for({})
+    try:
+        await hub.sync(sup)
+        app = hub.app_for("all")
+        _, session_id = await _rpc(app, "initialize", _INIT_PARAMS)
+        payload, _ = await _rpc(
+            app, "tools/call", {"name": "sleepy-one_world", "arguments": {"q": "x"}},
+            session_id=session_id,
+        )
+        result = payload["result"]
+        assert result["isError"] and "call sleepy-one_world again" in result["content"][0]["text"]
+        assert woken == [sleepy.id]
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            repo.delete_server(session, sleepy.id)
+
+
+async def test_a_failed_wake_does_not_hold_the_group_request(clean_settings):
+    with Session(get_engine()) as session:
+        broken = _mk_server(session, "Broken One")
+    _cache_tools(broken.id, "x")
+    _write_groups({"all": "*"})
+    sup = SimpleNamespace(
+        running_endpoints=lambda: [],
+        request_started=lambda _: None,
+        request_finished=lambda _: None,
+        is_idle=lambda _: True,
+        wake=lambda _: True,
+        unit=lambda _: SimpleNamespace(state="failed", startup_status=None),
+    )
+    hub = _hub_for({})
+    try:
+        await hub.sync(sup)
+        started = asyncio.get_running_loop().time()
+        assert await hub.wake_for("all", ["broken-one_x"], sup, timeout=30)
+        assert asyncio.get_running_loop().time() - started < 5
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            repo.delete_server(session, broken.id)
+
+
+def test_route_wakes_for_the_tools_a_request_calls(clean_settings):
+    _write_groups({"team": "*"})
+    with TestClient(create_app()) as client:
+        _stub_group(client, "team")
+        woke = []
+
+        async def wake_for(name, tools, supervisor, timeout):
+            woke.append((name, tools))
+            return False
+
+        client.app.state.groups.wake_for = wake_for
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "a_b", "arguments": {}}}
+        assert client.post("/g/team/mcp", headers=LOOPBACK, json=call).status_code == 200
+        assert woke == [("team", ["a_b"])]
+        # A GET is a session's standalone stream: it carries no member's call.
+        client.get("/g/team/mcp", headers=LOOPBACK)
+        assert woke == [("team", ["a_b"])]

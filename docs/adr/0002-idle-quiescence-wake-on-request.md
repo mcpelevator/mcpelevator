@@ -8,8 +8,12 @@ enabled, and the reconciler deliberately does not restart it — so "enabled" no
 means "available on demand", not "process resident". The next `/s` request wakes
 it: the proxy requests an activation and holds the request until readiness (bounded
 by the startup timeout), reusing ADR-0001's bounded-activation machinery for the
-wake path. Group (`/g`) traffic marks members active but does not wake them, since
-a bundle mounts only running members and remounts on the reconcile after a wake.
+wake path. A group (`/g`) keeps listing an idle member's tools from that cache, and a
+`tools/call` naming one wakes that member alone: the dispatcher reads the call's tool
+names, wakes the members that own them, holds the request until they're mounted, and
+then serves it. Listing and other members' calls don't wake it, so a group never starts
+every member to answer one call. Resources and prompts of an idle member aren't listed
+until it's woken.
 Operator actions (stop, disable, delete, edit, retry) always override quiescence.
 
 An open handshake-era MCP session on `/s` also holds quiescence off. Such a session
@@ -21,7 +25,7 @@ that server's sessions, since they died with the bridge. Clients often never sen
 stops counting. That ceiling trades a server that never sleeps for one that may stop
 under a client that pauses longer than an hour. Sessionless `2026-07-28` traffic has no
 session to hold. Group (`/g`) sessions are not tracked: the hub's sessions live in the
-control plane, not in a member's bridge, and group traffic does not wake members anyway.
+control plane, not in a member's bridge, and only a tool call wakes a member.
 A request that wakes a server counts as in flight from before the wake, so a startup
 that outlasts the idle window can't quiesce the server again before that request gets
 there.
