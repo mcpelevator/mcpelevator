@@ -101,4 +101,12 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
     fi
 fi
 
+# The control plane must run on the stdlib asyncio loop: uvloop (uvicorn's `auto`
+# pick) reaps subprocesses with its own waitpid and takes the ptrace stops idle mode
+# `park` waits for (ADR-0006). The CMD passes `--loop asyncio`, but a container
+# recreated from its old config keeps the CMD it was created with, and this script
+# always comes from the current image. uvicorn reads UVICORN_LOOP for `--loop`;
+# bridges call uvicorn.run() directly and ignore it.
+export UVICORN_LOOP="${UVICORN_LOOP:-asyncio}"
+
 exec "$@"
