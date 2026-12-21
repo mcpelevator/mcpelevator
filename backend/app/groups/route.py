@@ -309,9 +309,18 @@ class GroupDispatch:
                 # request until it's mounted). Listing, initialize and other
                 # members' calls leave it asleep.
                 tools = attribution.tools_from_body(body) if body is not None else []
-                if supervisor is not None and not stream and await self._hub.wake_for(
-                    name, tools, supervisor, float(get_settings().start_timeout_s)
-                ):
+                woken = (
+                    await self._hub.wake_for(
+                        name, tools, supervisor, float(get_settings().start_timeout_s)
+                    )
+                    if supervisor is not None and not stream
+                    else set()
+                )
+                # wake_for counted each woken member in flight before waking it; the
+                # finally below ends those along with the rest.
+                for member_id in woken:
+                    leased[f"\0wake:{member_id}"] = member_id
+                if woken:
                     fresh = self._hub.app_for(name)
                     if fresh is None:
                         await Response("group not ready", status_code=503)(scope, receive, send)

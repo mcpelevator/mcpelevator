@@ -177,6 +177,11 @@ def tool_summary(tool) -> dict:
         "input_schema": tool.input_schema or {},
         "has_output_schema": tool.output_schema is not None,
     }
+    # A tool's task requirement rides along so a group listing it from this cache while
+    # the server is idle states the same call contract (groups.hub._IdleTool).
+    execution = getattr(tool, "execution", None)
+    if execution is not None:
+        summary["execution"] = execution.model_dump(by_alias=True, exclude_none=True)
     from app.plugins.comparison_jobs import MARKER
 
     meta = getattr(tool, "meta", None) or {}

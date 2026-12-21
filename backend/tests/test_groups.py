@@ -1870,14 +1870,15 @@ def _waking_supervisor(running: list, idle: dict) -> SimpleNamespace:
     )
 
 
-def _cache_tools(server_id: str, *names: str) -> None:
+def _cache_tools(server_id: str, *names: str, **extra) -> None:
     """The tool cache an idle member's runtime row keeps from its last start."""
     with Session(get_engine()) as session:
         repo.upsert_runtime(
             session, server_id, state="idle",
             tools=[
                 {"name": n, "description": f"cached {n}",
-                 "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}
+                 "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                 **extra}
                 for n in names
             ],
         )
@@ -1993,7 +1994,7 @@ def test_route_wakes_for_the_tools_a_request_calls(clean_settings):
 
         async def wake_for(name, tools, supervisor, timeout):
             woke.append((name, tools))
-            return False
+            return set()
 
         client.app.state.groups.wake_for = wake_for
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2003,3 +2004,100 @@ def test_route_wakes_for_the_tools_a_request_calls(clean_settings):
         # A GET is a session's standalone stream: it carries no member's call.
         client.get("/g/team/mcp", headers=LOOPBACK)
         assert woke == [("team", ["a_b"])]
+
+
+async def test_a_waking_member_stays_listed_and_held_in_flight(clean_settings):
+    """While a cold wake runs, the activation clears the member's cache and it's no
+    longer idle: it stays listed with the tools it had, so a concurrent call joins the
+    wake, and it's counted in flight from before the wake until the caller lets go."""
+    with Session(get_engine()) as session:
+        sleepy = _mk_server(session, "Sleepy One")
+    _cache_tools(sleepy.id, "world")
+    _write_groups({"all": "*"})
+    state = {"idle": True, "unit": None}
+    flights: list[tuple[str, str]] = []
+    sup = SimpleNamespace(
+        running_endpoints=lambda: [],
+        request_started=lambda sid: flights.append(("start", sid)),
+        request_finished=lambda sid: flights.append(("finish", sid)),
+        is_idle=lambda sid: state["idle"],
+        wake=lambda sid: state.update(idle=False) or True,
+        unit=lambda _: state["unit"],
+    )
+    hub = _hub_for({})
+    try:
+        await hub.sync(sup)
+        assert hub._sleeping["all"] == {"sleepy-one": sleepy.id}
+        # The activation starts: not idle any more, and its row's cache is cleared.
+        with Session(get_engine()) as session:
+            repo.upsert_runtime(session, sleepy.id, state="starting", tools=[])
+        # Its startup outlasts the caller's wait.
+        state["unit"] = SimpleNamespace(state="starting", startup_status={"phase": "spawn"})
+        woken = await hub.wake_for("all", ["sleepy-one_world"], sup, timeout=0.05)
+        assert woken == {sleepy.id}
+        assert flights == [("start", sleepy.id)]  # held before the wake, not let go
+        # Still starting past the caller's deadline: still listed.
+        await hub.sync(sup)
+        assert await _list_tool_names(hub.app_for("all")) == ["sleepy-one_world"]
+        # A second caller joins the same wake rather than finding no tool.
+        assert await hub.wake_for("all", ["sleepy-one_world"], sup, timeout=0.05) == {sleepy.id}
+        # Once the activation is gone and the deadline has passed, it's dropped.
+        state["unit"] = None
+        hub._waking = {sid: 0.0 for sid in hub._waking}
+        await hub.sync(sup)
+        assert hub._sleeping["all"] == {}
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            repo.delete_server(session, sleepy.id)
+
+
+async def test_a_personal_account_member_is_not_listed_from_its_cache(clean_settings):
+    """A personal-account member's catalog is checked per request against its owner by
+    its transport; a cached listing would skip that, so it isn't listed while idle."""
+    with Session(get_engine()) as session:
+        mine = service.create_server(
+            session, name="Mine", runner="command", command="tool",
+            env={"ACME_PROFILE": "mcpe-" + "0" * 32},
+        )
+        mine_id = mine.id
+    _cache_tools(mine_id, "secret")
+    _write_groups({"all": "*"})
+    sup = SimpleNamespace(
+        running_endpoints=lambda: [], request_started=lambda _: None,
+        request_finished=lambda _: None, is_idle=lambda _: True,
+        wake=lambda _: True, unit=lambda _: None,
+    )
+    hub = _hub_for({})
+    try:
+        await hub.sync(sup)
+        assert hub._sleeping["all"] == {}
+        assert await _list_tool_names(hub.app_for("all")) == []
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            repo.delete_server(session, mine_id)
+
+
+async def test_a_cached_tool_keeps_its_task_requirement(clean_settings):
+    with Session(get_engine()) as session:
+        sleepy = _mk_server(session, "Sleepy One")
+    _cache_tools(sleepy.id, "long", execution={"taskSupport": "required"})
+    _write_groups({"all": "*"})
+    sup = SimpleNamespace(
+        running_endpoints=lambda: [], request_started=lambda _: None,
+        request_finished=lambda _: None, is_idle=lambda _: True,
+        wake=lambda _: True, unit=lambda _: None,
+    )
+    hub = _hub_for({})
+    try:
+        await hub.sync(sup)
+        app = hub.app_for("all")
+        _, session_id = await _rpc(app, "initialize", _INIT_PARAMS)
+        payload, _ = await _rpc(app, "tools/list", session_id=session_id)
+        [tool] = payload["result"]["tools"]
+        assert tool["execution"] == {"taskSupport": "required"}
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            repo.delete_server(session, sleepy.id)

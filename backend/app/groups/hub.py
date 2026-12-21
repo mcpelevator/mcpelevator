@@ -59,6 +59,7 @@ from mcp.server.subscriptions import (
     ToolsListChanged,
 )
 from mcp_types import SubscriptionsListenRequestParams
+from mcp.types import ToolExecution
 from fastmcp.client.transports import ClientTransport, StreamableHttpTransport
 from fastmcp.server import create_proxy
 from fastmcp.server.providers.aggregate import AggregateProvider
@@ -306,6 +307,12 @@ class GroupHub:
         # Per group, ``{slug: server_id}`` for the idle members the bundle lists from
         # their cached tools (see _IdleTool), so a call can wake the one it names.
         self._sleeping: dict[str, dict[str, str]] = {}
+        # Members a call is waking (server id -> loop deadline). They stay listed, from
+        # the tools they were listed with (_listed), until they're mounted or the
+        # deadline passes, so a concurrent call joins the same wake instead of finding
+        # no tool.
+        self._waking: dict[str, float] = {}
+        self._listed: dict[str, tuple] = {}
 
     def app_for(self, name: str) -> Optional[ASGIApp]:
         """The group's current Streamable-HTTP ASGI app, or ``None`` (not yet built —
@@ -387,11 +394,9 @@ class GroupHub:
                 aliases = {s.id: _member_aliases(s) for s in rows}
                 builtin = {s.id for s in rows if s.runner == BUILTIN_RUNNER}
                 slugs = {s.id: s.slug for s in rows}
-                is_idle = getattr(supervisor, "is_idle", None)
                 cached = {
-                    r.server_id: list(r.tools or [])
+                    r.server_id: tuple(r.tools or [])
                     for r in session.exec(select(ServerRuntime))
-                    if is_idle is not None and is_idle(r.server_id)
                 }
 
             running = supervisor.running_endpoints()
@@ -405,19 +410,45 @@ class GroupHub:
                 if name not in groups:
                     del self._sleeping[name]
             running_ids = {server_id for server_id, *_ in running}
+            is_idle = getattr(supervisor, "is_idle", lambda _: False)
+            now = asyncio.get_running_loop().time()
+            unit_for = getattr(supervisor, "unit", lambda _: None)
+
+            def still_waking(server_id: str, deadline: float) -> bool:
+                # Past the deadline of every call that woke it, a member is still
+                # waking while its activation is (a slow start outlasting the wait).
+                if server_id in running_ids:
+                    return False
+                unit = unit_for(server_id)
+                return deadline > now or (unit is not None and unit.state == "starting")
+
+            self._waking = {
+                sid: deadline for sid, deadline in self._waking.items()
+                if still_waking(sid, deadline)
+            }
+            listed: dict[str, tuple] = {}
             for name, member_ids in groups.items():
                 entries: list[tuple[str, str, str, int]] = []
                 mounted: dict[str, str] = {}
                 members = set(member_ids or [])
                 # An idle member is out of the running set, but its tools stay listed
                 # from the cache its last start probed, so a caller can still name one;
-                # calling it wakes that member alone (wake_for).
-                sleeping = [
-                    (sid, slugs[sid], tuple(cached[sid]))
-                    for sid in member_ids or []
-                    if sid in cached and sid not in running_ids
-                    and _mountable(servers.get(sid), default)
-                ]
+                # calling it wakes that member alone (wake_for). A starting activation
+                # clears the cache, so one being woken keeps what it was listed with.
+                # A personal-account member is left out: its catalog is the owner's,
+                # checked per request by its transport, which a cached list skips.
+                sleeping = []
+                for sid in member_ids or []:
+                    if (
+                        sid in running_ids or sid in personal
+                        or not (is_idle(sid) or sid in self._waking)
+                        or not _mountable(servers.get(sid), default)
+                    ):
+                        continue
+                    tools = cached.get(sid) or self._listed.get(sid, ())
+                    if tools:
+                        sleeping.append((sid, slugs[sid], tools))
+                        listed[sid] = tools
                 self._sleeping[name] = {slug: sid for sid, slug, _ in sleeping}
                 for server_id, slug, host, port in running:
                     if server_id not in members:
@@ -475,19 +506,24 @@ class GroupHub:
                     # converge this pass; the reconciler retries the failed one next pass.
                     logger.exception("group %r sync error", name)
                     await self._teardown(name)
+            self._listed = listed
 
-    async def wake_for(self, name: str, tools: list[str], supervisor, timeout: float) -> bool:
+    async def wake_for(
+        self, name: str, tools: list[str], supervisor, timeout: float
+    ) -> set[str]:
         """Wake the idle members of group ``name`` that own ``tools`` (namespaced tool
         names a request calls) and hold until they are mounted. Only those members: a
         call to one tool must not start the rest of the group.
 
         Waits until each is running or has failed, bounded by ``timeout``, then
-        remounts so the request is served by the member it woke. False when the
-        request calls no idle member's tool, so the caller can skip re-reading the
-        bundle."""
+        remounts so the request is served by the member it woke. Returns the members
+        it woke, each already counted in flight (``request_started``) from before its
+        wake, so the idle sweep can't stop it again before the call reaches it; the
+        caller ends those with ``request_finished``. Empty when the request calls no
+        idle member's tool."""
         sleeping = self._sleeping.get(name)
         if not sleeping or not tools:
-            return False
+            return set()
         slugs = set(sleeping) | set(self.mounted_members(name))
         targets: set[str] = set()
         for tool in tools:
@@ -495,24 +531,32 @@ class GroupHub:
             if hit is not None and hit[0] in sleeping:
                 targets.add(sleeping[hit[0]])
         if not targets:
-            return False
-        for server_id in targets:
-            supervisor.wake(server_id)  # False when another request already woke it
+            return set()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        pending = set(targets)
-        while pending and loop.time() < deadline:
-            for server_id in list(pending):
-                unit = supervisor.unit(server_id)
-                if unit is not None and (
-                    unit.state == "running"
-                    or (unit.state == "failed" and unit.startup_status is None)
-                ):
-                    pending.discard(server_id)
-            if pending:
-                await asyncio.sleep(_WAKE_POLL_S)
-        await self.sync(supervisor)
-        return True
+        for server_id in targets:
+            supervisor.request_started(server_id)
+        try:
+            for server_id in targets:
+                self._waking[server_id] = max(self._waking.get(server_id, 0.0), deadline)
+                supervisor.wake(server_id)  # False when another request already woke it
+            pending = set(targets)
+            while pending and loop.time() < deadline:
+                for server_id in list(pending):
+                    unit = supervisor.unit(server_id)
+                    if unit is not None and (
+                        unit.state == "running"
+                        or (unit.state == "failed" and unit.startup_status is None)
+                    ):
+                        pending.discard(server_id)
+                if pending:
+                    await asyncio.sleep(_WAKE_POLL_S)
+            await self.sync(supervisor)
+        except BaseException:
+            for server_id in targets:
+                supervisor.request_finished(server_id)
+            raise
+        return targets
 
     def _make_proxy(
         self,
@@ -876,10 +920,14 @@ class _IdleTool(Tool):
 
     def __init__(self, summary: dict, slug: str, wake: Callable[[], None]) -> None:
         schema = summary.get("input_schema") or {}
+        execution = summary.get("execution")
         super().__init__(
             name=summary["name"],
             description=summary.get("description") or None,
             parameters=schema if schema.get("type") == "object" else {"type": "object", "properties": {}},
+            # Kept so discovery while idle states the same call contract (a tool that
+            # requires a task must be called as one).
+            execution=ToolExecution.model_validate(execution) if execution else None,
         )
         self._slug = slug
         self._wake = wake
