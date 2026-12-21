@@ -283,10 +283,13 @@ it('names the provider and Expose restriction separately for enabled and disable
 it('shows the parked glyph and wake explanation alongside the idle state', async () => {
 	servers[0].state = 'idle';
 	servers[0].enabled = true;
+	Object.assign(servers[0], { parked: true, parked_bytes: 155 * 1024 * 1024, rss_bytes: 0, processes: 1 });
 	await render('http://localhost/');
 	const state = cell('files', 'State');
 	expect(state.textContent).toContain('Idle');
 	expect(state.textContent).toContain('parked · wakes on the next request');
+	// A parked server's memory is its dump on disk, not the ~0 B its frozen processes hold.
+	expect(cell('files', 'Memory').textContent).toContain('155 MiB on disk');
 	expect(state.querySelector('svg')).toBeTruthy();
 	expect(document.querySelector('table[aria-label="Servers"] a[href="/server/fetch"]')!.closest('tr')!.textContent).not.toContain('parked');
 });

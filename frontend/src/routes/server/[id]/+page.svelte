@@ -1064,7 +1064,7 @@
 				<div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
 					<span class="truncate font-mono text-ink-dim">{server.slug} · {server.owner_id ? `Owner ${server.owner_name || server.owner_id}` : 'Admin-owned'}</span>
 					{#if resources}
-						<span class="whitespace-nowrap font-mono tabular-nums text-ink-dim" title={resourcesNote(server.runner)}
+						<span class="whitespace-nowrap font-mono tabular-nums text-ink-dim" title={resourcesNote(server.runner, resources.parked)}
 							><span class="sr-only">Memory </span>{resources.memory} · {resources.processes}</span
 						>
 					{/if}

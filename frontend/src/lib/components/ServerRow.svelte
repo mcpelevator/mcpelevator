@@ -195,7 +195,7 @@
 				<svg class="size-4 shrink-0 text-state-idle" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
 					<path d="M3 1v17h14V1M10 1v8" /><rect x="6" y="9" width="8" height="7" rx="1" /><path d="M10 11v5" />
 				</svg>
-				parked · wakes on the next request
+				{server.parked ? 'parked' : 'stopped'} · wakes on the next request
 			</span>
 		{/if}
 	</td>
@@ -204,7 +204,7 @@
 	<td class="tabular-nums">
 		<span class="mobile-label">Memory</span>
 		{#if resources}
-			<span class="whitespace-nowrap" title={resourcesNote(server.runner)}>{resources.memory}</span>
+			<span class="whitespace-nowrap" title={resourcesNote(server.runner, resources.parked)}>{resources.memory}</span>
 			<span class="block whitespace-nowrap text-xs">{resources.processes}</span>
 		{:else}
 			<span title={noResourcesReason(server)}><span aria-hidden="true">—</span><span class="sr-only">{noResourcesReason(server)}</span></span>

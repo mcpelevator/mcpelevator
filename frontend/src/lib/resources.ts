@@ -25,12 +25,19 @@ export function formatProcesses(count: number): string {
 }
 
 /** A server's measured footprint, or null when nothing was measured: no live bridge,
- * a host without /proc, or a summary from a route that doesn't measure. */
+ * a host without /proc, or a summary from a route that doesn't measure. A parked
+ * server's frozen processes hold almost nothing resident, so its memory reads as the
+ * size of the dump it was written to on disk instead (`parked` is then true). */
 export function serverResources(
-	server: Pick<ServerSummary, 'rss_bytes' | 'processes'>
-): { memory: string; processes: string } | null {
+	server: Pick<ServerSummary, 'rss_bytes' | 'processes' | 'parked' | 'parked_bytes'>
+): { memory: string; processes: string; parked: boolean } | null {
 	if (typeof server.rss_bytes !== 'number' || typeof server.processes !== 'number') return null;
-	return { memory: formatMemory(server.rss_bytes), processes: formatProcesses(server.processes) };
+	const parked = server.parked === true && typeof server.parked_bytes === 'number';
+	return {
+		memory: parked ? `${formatMemory(server.parked_bytes!)} on disk` : formatMemory(server.rss_bytes),
+		processes: formatProcesses(server.processes),
+		parked
+	};
 }
 
 /** The states in which a server has no live bridge to measure. */
@@ -48,7 +55,10 @@ export function noResourcesReason(server: Pick<ServerSummary, 'state'>): string 
 }
 
 /** What the figures count, for their tooltip. */
-export function resourcesNote(runner: Runner): string {
+export function resourcesNote(runner: Runner, parked = false): string {
+	if (parked) {
+		return 'Parked: the processes are frozen and their memory is written to disk. The next request reads it back and resumes them.';
+	}
 	const base =
 		'Resident memory of the bridge and every process under it. Pages shared between processes count once per process, so this can be more than stopping the server frees.';
 	return runner === 'docker'

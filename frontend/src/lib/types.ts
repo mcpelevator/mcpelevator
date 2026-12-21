@@ -83,6 +83,10 @@ export interface ServerSummary {
 	 * no /proc; absent on summaries from routes that don't measure (create/update). */
 	rss_bytes?: number | null;
 	processes?: number | null;
+	/** Issue #554: idle and parked (frozen, its memory written to disk) rather than
+	 * stopped, and the size of that dump. Absent on routes that don't report it. */
+	parked?: boolean;
+	parked_bytes?: number | null;
 	tools_count: number;
 	/** The discovered tools' exposed names (after hiding and renames), for search.
 	 * Optional so synthetic summaries (the group copy-menu shim) need not carry it. */
