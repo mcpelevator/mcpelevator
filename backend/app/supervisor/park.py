@@ -507,9 +507,12 @@ def discard(parked: Parked) -> None:
     _TRACER.submit(_kill, parked).result()
 
 
-def probe(dump_dir: os.PathLike | str, argv: Optional[Sequence[str]] = None, env=None) -> Optional[str]:
+def probe(
+    dump_dir: os.PathLike | str, argv: Optional[Sequence[str]] = None, env=None, *, loop=None
+) -> Optional[str]:
     """None when parking works here, else why not. Parks and wakes a throwaway child
-    (``argv``, already wrapped for the child user when there is one)."""
+    (``argv``, already wrapped for the child user when there is one). ``loop`` is the
+    event loop that spawns the servers' bridges."""
     if platform.machine() != "x86_64":
         return f"parking needs x86-64 (this host is {platform.machine()})"
     try:
@@ -522,6 +525,15 @@ def probe(dump_dir: os.PathLike | str, argv: Optional[Sequence[str]] = None, env
     can_use_pidfd = getattr(asyncio.unix_events, "can_use_pidfd", None)
     if can_use_pidfd is None or not can_use_pidfd():
         return "asyncio can't watch child processes through pidfds"
+    # uvloop (uvicorn's default whenever it is installed) reaps its subprocesses with
+    # waitpid on every SIGCHLD, and a ptrace stop is reported to any waitpid in the
+    # tracer's process: it would take the bridge's stop and record the bridge as exited.
+    # The probe's own child isn't the loop's, so a test park can't catch this.
+    if loop is not None and type(loop).__module__.partition(".")[0] != "asyncio":
+        return (
+            f"the control plane runs on {type(loop).__module__}, which reaps child processes"
+            " itself and would take the stops a park waits for; run uvicorn with --loop asyncio"
+        )
     argv = list(argv or [sys.executable, "-c", PROBE_SCRIPT])
     try:
         child = subprocess.Popen(

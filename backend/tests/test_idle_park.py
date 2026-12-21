@@ -6,6 +6,7 @@ the sweep parks, wakes and discards real processes through the real engine.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
 import stat
@@ -321,9 +322,9 @@ def test_the_probe_parks_a_child_running_as_the_child_user(monkeypatch):
     argvs = []
     real = park.probe
 
-    def spy(directory, argv=None, env=None):
+    def spy(directory, argv=None, env=None, **kwargs):
         argvs.append(argv)
-        return real(directory, argv, env)
+        return real(directory, argv, env, **kwargs)
 
     monkeypatch.setattr(park, "probe", spy)
     s = Supervisor()
@@ -354,3 +355,36 @@ def test_a_refused_trace_names_the_missing_capability(monkeypatch, tmp_path):
     monkeypatch.setattr(park, "park", refused)
     reason = park.probe(tmp_path)
     assert "--cap-add=SYS_PTRACE" in reason and "MCPE_CHILD_UID" in reason
+
+
+def test_the_probe_refuses_a_loop_that_reaps_children_itself(monkeypatch, tmp_path):
+    """uvloop (uvicorn's default whenever it's installed) reaps its subprocesses with
+    waitpid on every SIGCHLD. A ptrace stop is reported to any waitpid in the tracer's
+    process, so it takes the bridge's stop: the park times out ("did not stop in
+    time") and the loop records the still-running bridge as exited, so the stop that
+    follows never signals it and every idle sweep leaks a server."""
+    import asyncio.unix_events
+
+    import uvloop
+
+    monkeypatch.setattr(park.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(asyncio.unix_events, "can_use_pidfd", lambda: True, raising=False)
+    loop = uvloop.new_event_loop()
+    try:
+        reason = park.probe(tmp_path, loop=loop)
+    finally:
+        loop.close()
+    assert reason is not None and "--loop asyncio" in reason
+
+
+async def test_the_supervisor_probes_with_its_own_loop(sup, idle_server, monkeypatch):
+    loops = []
+
+    def spy(*args, **kwargs):
+        loops.append(kwargs.get("loop"))
+        return "nope"
+
+    monkeypatch.setattr(park, "probe", spy)
+    sup.park_unavailable = "not probed"
+    await sup.reconcile_once()
+    assert loops == [asyncio.get_running_loop()]
