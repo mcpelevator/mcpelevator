@@ -75,14 +75,11 @@ def _delete_group_and_tokens(session: Session, name: str, principal: Principal) 
 
 def _info(request: Request, session: Session, name: str, members) -> GroupInfo:
     """One group as the API reports it: each resolved member with its name, live state
-    and whether the bundle serves it now (issue #552), and the members an idle timeout
-    takes out of the bundle (issue #548): a group mounts only running members, and /g
-    traffic never wakes an idle one (ADR-0002)."""
+    and whether the bundle serves its tools now (issue #552). An idle member counts:
+    the bundle lists its cached tools and a call to one wakes it (ADR-0002)."""
     sup = request.app.state.supervisor
     hub = getattr(request.app.state, "groups", None)
-    mounted = set(hub.mounted_members(name).values()) if hub is not None else set()
-    idle: list[str] = []
-    timed: list[str] = []
+    mounted = hub.served_members(name) if hub is not None else set()
     status: list[GroupMemberStatus] = []
     for server_id in registry.resolve(session, name) or []:
         server = repo.get_server(session, server_id)
@@ -98,18 +95,10 @@ def _info(request: Request, session: Session, name: str, members) -> GroupInfo:
                 mounted=server.id in mounted,
             )
         )
-        if not server.enabled:
-            continue
-        if sup.is_idle(server_id):
-            idle.append(server_id)
-        if registry.effective_idle_timeout(session, server) > 0:
-            timed.append(server_id)
     return GroupInfo(
         name=name,
         members=members,
         url=_url(request, name),
-        idle_members=idle,
-        idle_timeout_members=timed,
         member_status=status,
     )
 

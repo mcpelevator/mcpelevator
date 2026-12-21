@@ -159,11 +159,41 @@ describe('sortServers', () => {
 	});
 
 	it('sorts most used first, missing usage as zero', () => {
-		expect(names(sortServers(servers, 'used', { gamma: 40, beta: 3 })).slice(0, 3)).toEqual([
+		expect(names(sortServers(servers, 'used', { weekly: { gamma: 40, beta: 3 } })).slice(0, 3)).toEqual([
 			'gamma',
 			'beta',
 			'Alpha'
 		]);
+	});
+
+	it('sorts by runner, memory, calls and auth', () => {
+		const rows = [
+			server('one', { runner: 'uvx', rss_bytes: 10, auth: 'oauth' }),
+			server('two', { runner: 'docker', rss_bytes: null, auth: 'none' }),
+			server('three', { runner: 'npx', rss_bytes: 99, auth: 'bearer' })
+		];
+		expect(names(sortServers(rows, 'runner'))).toEqual(['two', 'three', 'one']);
+		// Unmeasured memory sorts last in either direction.
+		expect(names(sortServers(rows, 'memory'))).toEqual(['three', 'one', 'two']);
+		expect(names(sortServers(rows, 'memory', {}, true))).toEqual(['one', 'three', 'two']);
+		expect(names(sortServers(rows, 'calls', { daily: { one: 5, two: 7 } }))).toEqual([
+			'two',
+			'one',
+			'three'
+		]);
+		expect(names(sortServers(rows, 'auth'))).toEqual(['two', 'three', 'one']);
+	});
+
+	it('reverses a sort, keeping ties by name', () => {
+		expect(names(sortServers(servers, 'name', {}, true))).toEqual([
+			'zeta',
+			'gamma',
+			'epsilon',
+			'delta',
+			'beta',
+			'Alpha'
+		]);
+		expect(names(sortServers(servers, 'tools', {}, true)).slice(-3)).toEqual(['beta', 'gamma', 'Alpha']);
 	});
 
 	it('leaves the input untouched', () => {
@@ -180,7 +210,8 @@ describe('URL query', () => {
 			states: ['unhealthy', 'failed'],
 			runners: ['docker', 'mcpelevator'],
 			owner: 'u2',
-			sort: 'state'
+			sort: 'state',
+			reverse: true
 		};
 		const back = parseQuery(new URLSearchParams(serializeQuery(query)));
 		expect(back).toEqual(query);

@@ -37,6 +37,7 @@ from starlette.routing import get_route_path
 from starlette.types import Message, Receive, Scope, Send
 
 from app import usage
+from app.config import get_settings
 from app.plugins.notebook_revisions import EVENTS_DISPATCH
 from app.account_setup.access import OWNER_HEADER, OWNER_SCOPE
 from app.auth.bearer import _bearer_token
@@ -51,11 +52,8 @@ from app.runners.builtin import GROUP_HEADER, ORIGINAL_HOST_HEADER
 from app.usage import attribution
 
 
-async def _record_group_usage(
-    request: Request, receive: Receive, mounted: dict[str, str]
-) -> Receive:
-    """Count a tool called through the bundle against the MEMBER that owns it,
-    and return the receive channel the inner app should read.
+def _record_group_usage(body: bytes | None, mounted: dict[str, str]) -> None:
+    """Count a tool called through the bundle against the MEMBER that owns it.
 
     A tool reached through a group is the same tool call a direct ``/s`` request
     would make, so it belongs in the same counters — the hub namespaces tools by
@@ -69,15 +67,28 @@ async def _record_group_usage(
     off, or is excluded by the anti-downgrade rule is in the registry but has no
     provider in the bundle, so a call naming its namespace gets a tool-not-found —
     crediting it would let any caller inflate a server the request never reached.
+    (An idle member's tools are listed from its cache, but a call to one wakes it
+    and remounts it before this runs, so it is counted once it is really served.)
 
     `mounted` carries the server id with the slug, so this stays off the database:
     resolving a namespace by loading every registered server would put O(servers)
     of synchronous ORM work on the event loop for every group call, in the one
-    place the design keeps deliberately in-memory.
+    place the design keeps deliberately in-memory."""
+    if body is None or not mounted:
+        return
+    for name in attribution.tools_from_body(body):
+        hit = attribution.split_namespaced(name, mounted)
+        if hit is not None:
+            usage.record(mounted[hit[0]], [hit[1]])
+
+
+async def _read_body(request: Request, receive: Receive) -> tuple[bytes | None, Receive]:
+    """A POST's body, for usage and waking, and the receive channel the inner app
+    should read. ``None`` when there's nothing to parse.
 
     Reading the body consumes the ASGI stream, so every message pulled off it is
-    replayed to the inner app in order — usage accounting never changes what the
-    group serves.
+    replayed to the inner app in order — reading it never changes what the group
+    serves.
 
     The stream is read directly rather than through `Content-Length`, which is
     OPTIONAL: a chunked or HTTP/2 client sends none, and gating on it meant every
@@ -85,15 +96,15 @@ async def _record_group_usage(
     The parse cap does the bounding instead, and does it on what actually arrives
     rather than on what a header claims: reading stops the moment the cap is
     passed, so at most the cap plus one chunk is ever held."""
-    if request.method != "POST" or not mounted:
-        return receive
+    if request.method != "POST":
+        return None, receive
     # A declared length over the cap is the one case worth short-circuiting: the
     # body is known to be unparseable before a byte of it is buffered. An absent
     # or unparseable header says nothing and is NOT a reason to skip.
     raw_length = request.headers.get("content-length")
     try:
         if raw_length is not None and int(raw_length) > attribution.MAX_PARSE_BYTES:
-            return receive
+            return None, receive
     except ValueError:
         pass
 
@@ -119,7 +130,7 @@ async def _record_group_usage(
         # The client went away (or the stream couldn't be read). Nothing to count —
         # hand back the real channel and let the inner app see the disconnect it
         # would have seen without us.
-        return receive
+        return None, receive
 
     index = 0
 
@@ -133,12 +144,7 @@ async def _record_group_usage(
             return message
         return await receive()
 
-    if body is not None:
-        for name in attribution.tools_from_body(body):
-            hit = attribution.split_namespaced(name, mounted)
-            if hit is not None:
-                usage.record(mounted[hit[0]], [hit[1]])
-    return replay
+    return body, replay
 
 
 class GroupDispatch:
@@ -194,6 +200,26 @@ class GroupDispatch:
             await response(scope, receive, send)
             return
 
+        # A GET is a session's standalone stream (the bundle is stateful), and a
+        # subscriptions/listen POST is a 2026-07-28 caller's equivalent: each stays open
+        # for as long as the client is connected and carries the bundle's own
+        # notifications, not a member's call, so it neither wakes nor holds a member.
+        # Mcp-Method is trusted only where the SDK checks it against the body: on a
+        # request its MCP-Protocol-Version routes down the modern path (any version
+        # that isn't a handshake one, the same test the SDK's session manager applies).
+        # app.state.supervisor is assigned in the lifespan before any request is served.
+        app = scope.get("app")
+        supervisor = app.state.supervisor if app is not None else None
+        version = request.headers.get("mcp-protocol-version")
+        stream = request.method == "GET" or (
+            version is not None
+            and version not in HANDSHAKE_PROTOCOL_VERSIONS
+            and request.headers.get("mcp-method") == "subscriptions/listen"
+        )
+        # A gateway diagnostic carries its selected generation in-process. Its
+        # discovery neither wakes members nor renews their idle leases.
+        diagnostic = scope.get("mcpe.group_diagnostic")
+
         inner = self._hub.app_for(name)
         if inner is None:
             await Response("group not ready", status_code=503)(scope, receive, send)
@@ -225,10 +251,8 @@ class GroupDispatch:
         # traffic for every member for the WHOLE delegation — a long-lived
         # Streamable-HTTP/SSE stream through the bundle must not have a member
         # bridge quiesced from under it; request_finished restarts each member's
-        # idle clock when the stream closes. (Group requests don't WAKE idle
-        # members — the bundle mounts running members only, and remounting happens
-        # on the reconcile that follows a wake.) app.state.supervisor is assigned
-        # in the lifespan before any request is served — fail fast if missing.
+        # idle clock when the stream closes. (Idle members were woken and
+        # mounted below, once the body says which tool it calls.)
         #
         # The window OPENS BEFORE usage buffers the body: reading a slow upload can
         # take longer than a member's idle deadline, and a request already accepted
@@ -239,15 +263,8 @@ class GroupDispatch:
         # the group's) serves none of this request, so holding it in flight would
         # keep an unrelated bridge awake and reset its idle clock for traffic it
         # never saw. Snapshotted ONCE so start and finish stay balanced even if a
-        # reconcile swaps the instance mid-request.
-        #
-        # A GET is a session's standalone stream (the bundle is stateful), and a
-        # subscriptions/listen POST is a 2026-07-28 caller's equivalent: each stays open
-        # for as long as the client is connected and carries the bundle's own
-        # notifications, not a member's call, so it holds no member awake. Mcp-Method is
-        # trusted only where the SDK checks it against the body: on a request its
-        # MCP-Protocol-Version routes down the modern path (any version that isn't a
-        # handshake one, the same test the SDK's session manager applies).
+        # reconcile swaps the instance mid-request. Standalone streams (above) hold
+        # no member awake.
         mounted = self._hub.mounted_members(name)
         # Only in-process saved verification attaches a guard to the ASGI scope.
         verification = scope.get(VERIFICATION_GUARD)
@@ -259,21 +276,11 @@ class GroupDispatch:
                     scope, receive, send
                 )
                 return
-        app = scope.get("app")
-        supervisor = app.state.supervisor if app is not None else None
-        version = request.headers.get("mcp-protocol-version")
-        stream = request.method == "GET" or (
-            version is not None
-            and version not in HANDSHAKE_PROTOCOL_VERSIONS
-            and request.headers.get("mcp-method") == "subscriptions/listen"
-        )
-        # A gateway diagnostic carries its selected generation in-process. Check it
-        # after authorization, before delegating. Its discovery does not renew idle leases.
-        diagnostic = scope.get("mcpe.group_diagnostic")
+        # Check a gateway diagnostic's generation after authorization, before delegating.
         if diagnostic and request.method != "DELETE" and not diagnostic():
             await Response(status_code=409)(scope, receive, send)
             return
-        leased = {} if stream or diagnostic else mounted
+        leased = {} if stream or diagnostic else dict(mounted)
         for member_id in leased.values():
             if supervisor is not None:
                 supervisor.request_started(member_id)
@@ -294,8 +301,54 @@ class GroupDispatch:
             # calls. Stripping slashes here counted the redirect AND the request
             # the client then followed it with, so one tool call landed twice.
             # Verification has its own outcome at the observed member dispatch.
-            if subpath == "mcp" and not diagnostic and verification is None:
-                receive = await _record_group_usage(request, receive, mounted)
+            if subpath == "mcp" and not diagnostic:
+                body, receive = await _read_body(request, receive)
+                # Wake-on-request, as /s does, for exactly the members whose tools
+                # this request calls: an idle member's tools stay listed from its
+                # cache, and only a call to one of them starts it (and holds the
+                # request until it's mounted). Listing, initialize and other
+                # members' calls leave it asleep.
+                tools = attribution.tools_from_body(body) if body is not None else []
+                woken = (
+                    await self._hub.wake_for(
+                        name, tools, supervisor, float(get_settings().start_timeout_s)
+                    )
+                    if supervisor is not None and not stream
+                    else set()
+                )
+                # wake_for counted each woken member in flight before waking it; the
+                # finally below ends those along with the rest.
+                for member_id in woken:
+                    leased[f"\0wake:{member_id}"] = member_id
+                if woken:
+                    fresh = self._hub.app_for(name)
+                    if fresh is None:
+                        await Response("group not ready", status_code=503)(scope, receive, send)
+                        return
+                    if fresh is not inner:
+                        # Rebuilt meanwhile: a teardown follows an auth-affecting write,
+                        # and the new instance may mount members the old one excluded,
+                        # so the caller is authorized again before it's served there.
+                        try:
+                            await enforce(request, group_server(name))
+                        except HTTPException as exc:
+                            await JSONResponse(
+                                {"detail": exc.detail}, status_code=exc.status_code,
+                                headers=exc.headers,
+                            )(scope, receive, send)
+                            return
+                        if held:
+                            inner.release()
+                        inner, held = fresh, isinstance(fresh, _Counting)
+                        if held:
+                            inner.hold()
+                    mounted = self._hub.mounted_members(name)
+                    for slug, member_id in mounted.items():
+                        if member_id not in leased.values():
+                            supervisor.request_started(member_id)
+                            leased[slug] = member_id
+                if verification is None:
+                    _record_group_usage(body, mounted)
             await inner(sub_scope, receive, send)
         finally:
             if held:

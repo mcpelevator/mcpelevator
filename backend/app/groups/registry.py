@@ -193,28 +193,6 @@ def effective_idle_timeout(session: Session, server) -> int:
     return runtime_settings.idle_timeout_s(session)
 
 
-def idle_drop_warning(session: Session, server) -> str | None:
-    """Issue #548: a group's bundle mounts only RUNNING members and /g traffic never wakes
-    an idle one (ADR-0002), so an idle timeout on a group member takes it out of every
-    group it belongs to until a direct /s request wakes it. Returns the operator-facing
-    warning, or None when the server never idles or belongs to no group."""
-    timeout = effective_idle_timeout(session, server)
-    if timeout <= 0:
-        return None
-    names = groups_of(session, server.id)
-    if not names:
-        return None
-    source = "its own idle timeout" if server.idle_timeout_s is not None else "the global idle default"
-    routes = ", ".join(f"/g/{n}/mcp" for n in names)
-    return (
-        f"{server.slug} idles after {timeout}s ({source}) and is a member of "
-        f"{len(names)} group{'s' if len(names) != 1 else ''} ({', '.join(names)}). "
-        f"Once idle it drops out of {routes}, and group traffic does not wake it: only a "
-        f"direct /s/{server.slug}/mcp request does. Set idle_timeout_s to 0 to keep it "
-        f"in its groups."
-    )
-
-
 def disabled_member_warning(session: Session, server) -> str | None:
     """Issue #552: disabling a server keeps it a member of every group it belongs to, but
     a group mounts only running members, so its tools leave those bundles until it is

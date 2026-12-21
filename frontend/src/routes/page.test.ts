@@ -211,9 +211,34 @@ it('closes the client and row action menus one level at a time with Escape', asy
 });
 
 function cell(id: string, column: string) {
-	const index = [...document.querySelectorAll('table[aria-label="Servers"] th')].findIndex(th => th.textContent === column);
+	const index = [...document.querySelectorAll('table[aria-label="Servers"] th')].findIndex(th => th.textContent?.trim() === column);
 	return document.querySelector(`table[aria-label="Servers"] a[href="/server/${id}"]`)!.closest('tr')!.cells[index];
 }
+
+it('sorts by a column header, and reverses on a second click', async () => {
+	nav.goto.mockResolvedValue(undefined);
+	await render('http://localhost/');
+	const header = (label: string) =>
+		[...document.querySelectorAll<HTMLElement>('table[aria-label="Servers"] th')].find(
+			(th) => th.textContent?.trim() === label
+		)!;
+	expect(header('Server').getAttribute('aria-sort')).toBe('ascending');
+	expect(header('Tools').hasAttribute('aria-sort')).toBe(false);
+
+	header('Tools').querySelector('button')!.click();
+	expect(nav.goto).toHaveBeenLastCalledWith('/?sort=tools', { replace: true, reset: false });
+
+	header('Server').querySelector('button')!.click();
+	expect(nav.goto).toHaveBeenLastCalledWith('/?order=reverse', { replace: true, reset: false });
+});
+
+it('marks a reversed column sort as ascending', async () => {
+	await render('http://localhost/?sort=memory&order=reverse');
+	const memory = [...document.querySelectorAll('table[aria-label="Servers"] th')].find(
+		(th) => th.textContent?.trim() === 'Memory'
+	)!;
+	expect(memory.getAttribute('aria-sort')).toBe('ascending');
+});
 
 it('shows tools and one-day calls while sorting by seven-day usage', async () => {
 	servers[0].tools_count = 8;
@@ -258,10 +283,13 @@ it('names the provider and Expose restriction separately for enabled and disable
 it('shows the parked glyph and wake explanation alongside the idle state', async () => {
 	servers[0].state = 'idle';
 	servers[0].enabled = true;
+	Object.assign(servers[0], { parked: true, parked_bytes: 155 * 1024 * 1024, rss_bytes: 0, processes: 1 });
 	await render('http://localhost/');
 	const state = cell('files', 'State');
 	expect(state.textContent).toContain('Idle');
 	expect(state.textContent).toContain('parked · wakes on the next request');
+	// A parked server's memory is its dump on disk, not the ~0 B its frozen processes hold.
+	expect(cell('files', 'Memory').textContent).toContain('155 MiB on disk');
 	expect(state.querySelector('svg')).toBeTruthy();
 	expect(document.querySelector('table[aria-label="Servers"] a[href="/server/fetch"]')!.closest('tr')!.textContent).not.toContain('parked');
 });

@@ -37,12 +37,17 @@ describe('serverResources', () => {
 	it('formats both figures when the bridge was measured', () => {
 		expect(serverResources({ rss_bytes: 450_330_624, processes: 4 })).toEqual({
 			memory: '429 MiB',
-			processes: '4 processes'
+			processes: '4 processes',
+			parked: false
 		});
 	});
 
 	it('shows nothing when either figure is missing', () => {
 		expect(serverResources({ rss_bytes: null, processes: null })).toBeNull();
+		// Parked: the dump on disk stands in for the frozen processes' ~0 B.
+		expect(
+			serverResources({ rss_bytes: 0, processes: 1, parked: true, parked_bytes: 1_288_490_189 })
+		).toEqual({ memory: '1.2 GiB on disk', processes: '1 process', parked: true });
 		expect(serverResources({})).toBeNull();
 		expect(serverResources({ rss_bytes: 1024, processes: null })).toBeNull();
 	});

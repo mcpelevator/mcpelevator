@@ -362,13 +362,10 @@ def _summary(
 def _written(
     server: Server, sup, session: Session, base: str, principal: Principal
 ) -> ServerWritten:
-    """A create/update response: the summary plus issue #548's warning when an idle
-    timeout applies to a group member. Admins only, since groups are theirs to see."""
-    warning = group_registry.idle_drop_warning(session, server) if principal.is_admin else None
-    return ServerWritten(
-        **_summary(server, sup, session, base).model_dump(),
-        warnings=[warning] if warning else [],
-    )
+    """A create/update response: the summary, with no warnings today. (An idle
+    timeout no longer takes a member out of its groups, so issue #548's warning is
+    gone: a group lists an idle member's tools and a call to one wakes it.)"""
+    return ServerWritten(**_summary(server, sup, session, base).model_dump(), warnings=[])
 
 
 def _oauth_signature(server: Server) -> tuple:

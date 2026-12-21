@@ -83,6 +83,10 @@ export interface ServerSummary {
 	 * no /proc; absent on summaries from routes that don't measure (create/update). */
 	rss_bytes?: number | null;
 	processes?: number | null;
+	/** Issue #554: idle and parked (frozen, its memory written to disk) rather than
+	 * stopped, and the size of that dump. Absent on routes that don't report it. */
+	parked?: boolean;
+	parked_bytes?: number | null;
 	tools_count: number;
 	/** The discovered tools' exposed names (after hiding and renames), for search.
 	 * Optional so synthetic summaries (the group copy-menu shim) need not carry it. */
@@ -693,12 +697,6 @@ export interface GroupInfo {
 	members: GroupMembers;
 	/** Read-only, derived by the backend: the copyable /g/<name>/mcp URL. */
 	url: string;
-	/** Issue #548: enabled members idle right now, so missing from this group's tools
-	 * (group traffic doesn't wake them). Absent on an older backend. */
-	idle_members?: string[];
-	/** Enabled members with an idle timeout (their own or the global default): each
-	 * leaves this group whenever it goes idle. Absent on an older backend. */
-	idle_timeout_members?: string[];
 	/** Issue #552: every resolved member with its name, live state and whether this
 	 * group serves its tools right now. Absent on an older backend. */
 	member_status?: GroupMemberStatus[];

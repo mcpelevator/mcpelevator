@@ -213,7 +213,9 @@ One FastAPI process serves three surfaces in a single port (`backend/app/main.py
   mapping a group name to its members — either `"*"` (every registered server, present and
   future, except the built-in control MCP server) or an ordered list of server ids. Each group is served at `/g/<name>/mcp`: a
   control-plane-hosted FastMCP mounting a proxy per running member, tools namespaced by slug,
-  kept current after each reconcile via the supervisor's `on_converged` hook. The members sit in
+  kept current after each reconcile via the supervisor's `on_converged` hook. An idle member
+  stays listed from its cached tools (`_IdleTool`), and a `tools/call` naming one wakes that
+  member alone (`GroupHub.wake_for`, from the dispatcher) and holds the call until it's mounted. The members sit in
   one `AggregateProvider` per group, and a membership change builds a new one and swaps it into
   the bundle in one assignment (`GroupHub._install`), so the group's stateful sessions (the
   handshake-era back-channel for pushed roots/sampling/elicitation) survive it and see it at

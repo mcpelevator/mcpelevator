@@ -12,7 +12,17 @@ export type StateFilter = (typeof STATE_FILTERS)[number];
 /** The states that need a hand, picked together by the "Problems" chip. */
 export const PROBLEM_STATES: readonly StateFilter[] = ['failed', 'unhealthy'];
 
-export const SORTS = ['name', 'state', 'tools', 'added', 'used'] as const;
+export const SORTS = [
+	'name',
+	'state',
+	'runner',
+	'tools',
+	'memory',
+	'calls',
+	'auth',
+	'added',
+	'used'
+] as const;
 export type SortKey = (typeof SORTS)[number];
 
 /** `owner`: '' (anyone), 'mine', 'admin' (admin-owned) or a user id. */
@@ -22,9 +32,27 @@ export interface ServerQuery {
 	runners: Runner[];
 	owner: string;
 	sort: SortKey;
+	/** Flip the sort's natural direction (a second click on a column header). */
+	reverse: boolean;
 }
 
-export const DEFAULT_QUERY: ServerQuery = { q: '', states: [], runners: [], owner: '', sort: 'name' };
+export const DEFAULT_QUERY: ServerQuery = {
+	q: '',
+	states: [],
+	runners: [],
+	owner: '',
+	sort: 'name',
+	reverse: false
+};
+
+/** Sorts whose natural order is largest or newest first. The rest read A to Z, or
+ * problems first for state. */
+export const SORT_DESCENDING: ReadonlySet<SortKey> = new Set(['tools', 'memory', 'calls', 'added', 'used']);
+
+/** Whether `query`'s sort currently runs descending (for a header's arrow and aria-sort). */
+export function sortsDescending(query: Pick<ServerQuery, 'sort' | 'reverse'>): boolean {
+	return SORT_DESCENDING.has(query.sort) !== query.reverse;
+}
 
 /** The runner badge's label, which search also matches. */
 export const RUNNER_LABEL: Record<Runner, string> = {
@@ -99,26 +127,52 @@ const byName = (a: ServerSummary, b: ServerSummary) =>
 	a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) ||
 	a.slug.localeCompare(b.slug);
 
+const AUTH_ORDER: Record<ServerSummary['auth'], number> = { none: 0, bearer: 1, oauth: 2 };
+
+/** The usage figures some sorts read: tool calls per server id over 7 days (`weekly`,
+ * for "used") and over the last day (`daily`, for "calls"). Missing counts as 0. */
+export interface SortData {
+	weekly?: Record<string, number>;
+	daily?: Record<string, number>;
+}
+
 /** A sorted copy. `servers` must be in the list route's order (creation order), which
- * is what "added" reverses. `calls` maps a server id to its tool calls for "used";
- * a server missing from it counts as 0. Ties fall back to name. */
+ * is what "added" reverses. `reverse` flips the sort's own direction; ties always fall
+ * back to name, A to Z. A server with no memory figure sorts last either way. */
 export function sortServers<T extends ServerSummary>(
 	servers: T[],
 	sort: SortKey,
-	calls: Record<string, number> = {}
+	data: SortData = {},
+	reverse = false
 ): T[] {
-	const indexed = servers.map((server, i) => ({ server, i }));
-	const compare: Record<SortKey, (a: (typeof indexed)[0], b: (typeof indexed)[0]) => number> = {
+	const weekly = data.weekly ?? {};
+	const daily = data.daily ?? {};
+	type Row = { server: T; i: number };
+	const compare: Record<SortKey, (a: Row, b: Row) => number> = {
 		name: (a, b) => byName(a.server, b.server),
-		state: (a, b) =>
-			STATE_ORDER[filterState(a.server)] - STATE_ORDER[filterState(b.server)] ||
-			byName(a.server, b.server),
-		tools: (a, b) => b.server.tools_count - a.server.tools_count || byName(a.server, b.server),
+		state: (a, b) => STATE_ORDER[filterState(a.server)] - STATE_ORDER[filterState(b.server)],
+		runner: (a, b) =>
+			(RUNNER_LABEL[a.server.runner] ?? a.server.runner).localeCompare(
+				RUNNER_LABEL[b.server.runner] ?? b.server.runner
+			),
+		tools: (a, b) => b.server.tools_count - a.server.tools_count,
+		memory: (a, b) => (b.server.rss_bytes ?? 0) - (a.server.rss_bytes ?? 0),
+		calls: (a, b) => (daily[b.server.id] ?? 0) - (daily[a.server.id] ?? 0),
+		auth: (a, b) => AUTH_ORDER[a.server.auth] - AUTH_ORDER[b.server.auth],
 		added: (a, b) => b.i - a.i,
-		used: (a, b) =>
-			(calls[b.server.id] ?? 0) - (calls[a.server.id] ?? 0) || byName(a.server, b.server)
+		used: (a, b) => (weekly[b.server.id] ?? 0) - (weekly[a.server.id] ?? 0)
 	};
-	return indexed.sort(compare[sort]).map((x) => x.server);
+	const sign = reverse ? -1 : 1;
+	const measured = (row: Row) => typeof row.server.rss_bytes === 'number';
+	return servers
+		.map((server, i) => ({ server, i }))
+		.sort(
+			(a, b) =>
+				(sort === 'memory' ? Number(measured(b)) - Number(measured(a)) : 0) ||
+				sign * compare[sort](a, b) ||
+				byName(a.server, b.server)
+		)
+		.map((x) => x.server);
 }
 
 /** Does `query` narrow the list at all? (Sort alone doesn't.) */
@@ -139,7 +193,8 @@ export function parseQuery(params: Pick<URLSearchParams, 'get'>): ServerQuery {
 		states: list(params.get('state'), STATE_FILTERS),
 		runners: list(params.get('runner'), RUNNERS),
 		owner: (params.get('owner') ?? '').trim(),
-		sort: sort && SORTS.includes(sort) ? sort : 'name'
+		sort: sort && SORTS.includes(sort) ? sort : 'name',
+		reverse: params.get('order') === 'reverse'
 	};
 }
 
@@ -151,6 +206,7 @@ export function serializeQuery(query: ServerQuery): string {
 	if (query.runners.length) params.set('runner', query.runners.join(','));
 	if (query.owner) params.set('owner', query.owner);
 	if (query.sort !== 'name') params.set('sort', query.sort);
+	if (query.reverse) params.set('order', 'reverse');
 	const s = params.toString();
 	return s ? `?${s}` : '';
 }
