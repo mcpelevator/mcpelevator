@@ -396,6 +396,7 @@ class GroupHub:
                 builtin = {s.id for s in rows if s.runner == BUILTIN_RUNNER}
                 slugs = {s.id: s.slug for s in rows}
                 policed = {s.id for s in rows if s.tool_policies}
+                enabled = {s.id for s in rows if s.enabled}
                 cached = {
                     r.server_id: tuple(r.tools or [])
                     for r in session.exec(select(ServerRuntime))
@@ -426,7 +427,7 @@ class GroupHub:
 
             self._waking = {
                 sid: deadline for sid, deadline in self._waking.items()
-                if still_waking(sid, deadline)
+                if sid in enabled and still_waking(sid, deadline)
             }
             listed: dict[str, tuple] = {}
             for name, member_ids in groups.items():
@@ -445,6 +446,7 @@ class GroupHub:
                 for sid in member_ids or []:
                     if (
                         sid in running_ids or sid in personal or sid in policed
+                        or sid not in enabled
                         or not (is_idle(sid) or sid in self._waking)
                         or not _mountable(servers.get(sid), default)
                     ):

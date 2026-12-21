@@ -1871,8 +1871,12 @@ def _waking_supervisor(running: list, idle: dict) -> SimpleNamespace:
 
 
 def _cache_tools(server_id: str, *names: str, **extra) -> None:
-    """The tool cache an idle member's runtime row keeps from its last start."""
+    """The tool cache an idle member's runtime row keeps from its last start. An idle
+    member is an enabled one, so the row is enabled too."""
     with Session(get_engine()) as session:
+        row = repo.get_server(session, server_id)
+        row.enabled = True
+        repo.save_server(session, row)
         repo.upsert_runtime(
             session, server_id, state="idle",
             tools=[
@@ -2143,3 +2147,66 @@ async def test_an_idle_member_answers_its_aliases_and_hides_policed_catalogs(cle
         with Session(get_engine()) as session:
             for s in (sleepy, policed):
                 repo.delete_server(session, s.id)
+
+
+def test_a_request_is_reauthorized_before_moving_to_a_rebuilt_group(clean_settings):
+    """A wake can outlast a teardown (an auth-affecting write) that rebuilds the group,
+    and the new instance may mount members the old one excluded: the request is
+    authorized again before it's served there."""
+    from app.groups.hub import _Counting
+
+    async def old_app(scope, receive, send):
+        await JSONResponse({"app": "old"})(scope, receive, send)
+
+    async def new_app(scope, receive, send):
+        await JSONResponse({"app": "new"})(scope, receive, send)
+
+    old, new = _Counting(old_app), _Counting(new_app)
+    _write_groups({"team": "*"})
+    with TestClient(create_app()) as client:
+        _stub_group(client, "team", inner=old)
+        hub = client.app.state.groups
+
+        async def wake_for(name, tools, supervisor, timeout):
+            # The default provider tightens while the wake runs, rebuilding the group.
+            _write_groups({"team": "*"}, default_auth_provider="bearer")
+            hub.app_for = lambda n: new
+            return {"member"}
+
+        hub.wake_for = wake_for
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "m_t", "arguments": {}}}
+        r = client.post("/g/team/mcp", headers=LOOPBACK, json=call)
+        assert r.status_code == 401, r.text
+        assert old.active == 0 and new.active == 0
+
+
+async def test_a_disabled_member_is_not_listed_while_waking(clean_settings):
+    with Session(get_engine()) as session:
+        sleepy = _mk_server(session, "Sleepy One")
+        row = repo.get_server(session, sleepy.id)
+        row.enabled = True
+        repo.save_server(session, row)
+    _cache_tools(sleepy.id, "world")
+    _write_groups({"all": "*"})
+    sup = SimpleNamespace(
+        running_endpoints=lambda: [], request_started=lambda _: None,
+        request_finished=lambda _: None, is_idle=lambda _: False,
+        wake=lambda _: False, unit=lambda _: SimpleNamespace(state="starting", startup_status={}),
+    )
+    hub = _hub_for({})
+    try:
+        hub._waking[sleepy.id] = asyncio.get_running_loop().time() + 60
+        hub._listed[sleepy.id] = ({"name": "world"},)
+        await hub.sync(sup)
+        assert hub._sleeping["all"] == {"sleepy-one": sleepy.id}
+        with Session(get_engine()) as session:
+            row = repo.get_server(session, sleepy.id)
+            row.enabled = False
+            repo.save_server(session, row)
+        await hub.sync(sup)
+        assert hub._sleeping["all"] == {} and sleepy.id not in hub._waking
+    finally:
+        await hub.close()
+        with Session(get_engine()) as session:
+            repo.delete_server(session, sleepy.id)

@@ -325,7 +325,18 @@ class GroupDispatch:
                     if fresh is None:
                         await Response("group not ready", status_code=503)(scope, receive, send)
                         return
-                    if fresh is not inner:  # rebuilt meanwhile: serve from the new one
+                    if fresh is not inner:
+                        # Rebuilt meanwhile: a teardown follows an auth-affecting write,
+                        # and the new instance may mount members the old one excluded,
+                        # so the caller is authorized again before it's served there.
+                        try:
+                            await enforce(request, group_server(name))
+                        except HTTPException as exc:
+                            await JSONResponse(
+                                {"detail": exc.detail}, status_code=exc.status_code,
+                                headers=exc.headers,
+                            )(scope, receive, send)
+                            return
                         if held:
                             inner.release()
                         inner, held = fresh, isinstance(fresh, _Counting)
