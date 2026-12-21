@@ -429,7 +429,8 @@ server API, `list_servers` and `server_health` show `parked`, the dump size and 
 Limits: x86-64 only, shared memory stays resident, timers fire late after a long park
 (an upstream connection may need to reconnect), and the dump holds the server's
 secrets in plain form while it exists. A host that can't park (another architecture,
-Yama `ptrace_scope` 2 or 3, a refused trace, or a test park that doesn't leave its process intact) stops
+Yama `ptrace_scope` 2 or 3, a refused trace, a control plane on uvloop instead of
+`uvicorn --loop asyncio` as the image runs it, or a test park that doesn't leave its process intact) stops
 the server instead and logs why the first time a server would park. A wake that
 fails cold starts the server, and an edit to the launch config, a restart, a cache clear,
 disable or delete throws the parked state away. Parked state never survives a restart

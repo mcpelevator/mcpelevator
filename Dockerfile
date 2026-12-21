@@ -135,4 +135,6 @@ ENTRYPOINT ["tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 # Bind where MCPE_HOST/MCPE_PORT say, not a hardcoded 8080: under host networking
 # (the recommended Unraid/NAS setup) there is no port mapping, so the env var is
 # the only way to move the port. `exec` keeps uvicorn as tini's direct child.
-CMD ["/bin/sh", "-c", "exec uvicorn app.main:app --host \"${MCPE_HOST:-0.0.0.0}\" --port \"${MCPE_PORT:-8080}\""]
+# `--loop asyncio`: uvloop (uvicorn's `auto` pick) reaps subprocesses with its own
+# waitpid, which takes the ptrace stops idle mode `park` waits for (ADR-0006).
+CMD ["/bin/sh", "-c", "exec uvicorn app.main:app --loop asyncio --host \"${MCPE_HOST:-0.0.0.0}\" --port \"${MCPE_PORT:-8080}\""]

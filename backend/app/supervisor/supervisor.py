@@ -358,14 +358,15 @@ class Supervisor:
             self.park_unavailable = f"{directory} is unusable: {exc}"
             logger.warning("idle mode park is unavailable (%s)", self.park_unavailable)
 
-    def _probe_parking(self) -> None:
+    def _probe_parking(self, loop=None) -> None:
         """Check, once, that parking works on this host. Runs when a server first
-        would park, so an instance that never parks never traces a probe child."""
+        would park, so an instance that never parks never traces a probe child.
+        ``loop`` is the event loop the units spawn their bridges on."""
         # Children may run as another user (MCPE_CHILD_UID): probe one the same way.
         argv, env = child_user.wrap(
             [sys.executable, "-c", park.PROBE_SCRIPT], {"PATH": os.environ.get("PATH", "")}
         )
-        self.park_unavailable = park.probe(parked_dir(), argv, env)
+        self.park_unavailable = park.probe(parked_dir(), argv, env, loop=loop)
         if self.park_unavailable is not None:
             logger.warning(
                 "idle mode park is unavailable here (%s); servers set to park stop instead",
@@ -793,7 +794,7 @@ class Supervisor:
                     if (server.idle_mode or default_idle_mode) == "park" and (
                         self.park_unavailable == _NOT_PROBED
                     ):
-                        await asyncio.to_thread(self._probe_parking)
+                        await asyncio.to_thread(self._probe_parking, asyncio.get_running_loop())
                     if self._parkable(server, unit, default_idle_mode) and await self._park(
                         server_id, server.slug, unit, timeout
                     ):

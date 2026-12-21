@@ -2,7 +2,7 @@
 
 # Run the backend control plane with autoreload (http://127.0.0.1:8080).
 dev-backend:
-	cd backend && uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8080
+	cd backend && uv run uvicorn app.main:app --loop asyncio --reload --host 127.0.0.1 --port 8080
 
 # Run the SvelteKit dev server with HMR (http://localhost:5173, proxies to :8080).
 dev-frontend:

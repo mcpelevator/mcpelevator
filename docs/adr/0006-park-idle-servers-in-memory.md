@@ -47,14 +47,19 @@ ptrace binds a tracee to the thread that attached it, so every ptrace call runs 
 dedicated tracer thread. `PTRACE_O_EXITKILL` makes the kernel kill the tree if that
 thread or the control plane dies, so a tree can never run on with its memory gone. A
 real parent's wait sees its traced child's ptrace stops on Linux, which would break a
-thread-based asyncio child watcher, so the probe also requires the pidfd watcher.
+thread-based asyncio child watcher, so the probe also requires the pidfd watcher. For
+the same reason the control plane must run on the stdlib asyncio loop: uvloop (uvicorn's
+`--loop auto` pick whenever it is installed) reaps its subprocesses with `waitpid` on
+every SIGCHLD, so it takes the bridge's stop (the park times out) and records the bridge
+as exited (the stop that follows never signals it, leaking the tree). The image runs
+`--loop asyncio`, and the probe refuses any loop that isn't asyncio's own.
 
 ## Failing closed
 
 - The probe fails: every Server set to park stops instead, and the reason is logged
   once. It runs the first time a Server would park (never at boot, so an instance that
   doesn't park never traces anything) and checks x86-64, Yama `ptrace_scope` below 2
-  and the pidfd watcher, then parks and wakes a throwaway child three times (run as the
+  the pidfd watcher and the stdlib event loop, then parks and wakes a throwaway child three times (run as the
   child user under `MCPE_CHILD_UID`). The child holds known bytes and a thread, and it
   must answer with the same digest after every wake, so a host where a park kills or
   corrupts a process never parks. Under `MCPE_CHILD_UID` the control plane runs as root
