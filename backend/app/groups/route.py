@@ -250,9 +250,10 @@ class GroupDispatch:
         # Idle bookkeeping: an authenticated group request counts as in-flight
         # traffic for every member for the WHOLE delegation — a long-lived
         # Streamable-HTTP/SSE stream through the bundle must not have a member
-        # bridge quiesced from under it; request_finished restarts each member's
-        # idle clock when the stream closes. (Idle members were woken and
-        # mounted below, once the body says which tool it calls.)
+        # bridge quiesced from under it. When it closes, request_finished restarts the
+        # idle clock of the members it USED (all of them when the body doesn't say), so
+        # a client that only pings the group doesn't keep every member awake. (Idle
+        # members are woken and mounted below, once the body says which tool it calls.)
         #
         # The window OPENS BEFORE usage buffers the body: reading a slow upload can
         # take longer than a member's idle deadline, and a request already accepted
@@ -291,6 +292,7 @@ class GroupDispatch:
         held = isinstance(inner, _Counting)
         if held:
             inner.hold()
+        used: set[str] | None = None  # member ids; None = can't tell, so all of them
         try:
             # Count the tool calls this request carries (see _record_group_usage),
             # which may consume + replay the body. Only the bundle's own endpoint
@@ -347,6 +349,9 @@ class GroupDispatch:
                         if member_id not in leased.values():
                             supervisor.request_started(member_id)
                             leased[slug] = member_id
+                slugs = attribution.members_used(body, mounted)
+                if slugs is not None:
+                    used = {mounted[slug] for slug in slugs} | woken
                 if verification is None:
                     _record_group_usage(body, mounted)
             await inner(sub_scope, receive, send)
@@ -355,4 +360,6 @@ class GroupDispatch:
                 inner.release()
             for member_id in leased.values():
                 if supervisor is not None:
-                    supervisor.request_finished(member_id)
+                    supervisor.request_finished(
+                        member_id, used=used is None or member_id in used
+                    )
