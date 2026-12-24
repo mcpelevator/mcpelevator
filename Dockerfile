@@ -1,6 +1,6 @@
 # mcpelevator — single image: control plane + reverse proxy + SPA, batteries-included.
 # Stage 1: build the SvelteKit SPA.
-FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS frontend
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS frontend
 WORKDIR /fe
 COPY frontend/package*.json ./
 RUN npm ci
@@ -21,13 +21,15 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Node 26 (Current line until it goes Active LTS in Oct 2026) is pinned deliberately
 # to match the frontend build stage above — runtime npx and build-time Node stay on
 # one major. Bump both together when moving to the next line.
+# The exact nodejs version matters: builds reuse this layer from cache until its inputs
+# change, so an unpinned install keeps shipping whatever Node was current back then.
 # openssh-client: git's ssh transport for source-repository servers (`ssh://…`,
 # `git@host:path`); --no-install-recommends would otherwise drop it from git's deps.
 RUN --mount=type=bind,source=scripts/npm-11-tar-8.patch,target=/tmp/npm-tar.patch \
     apt-get update && apt-get install -y --no-install-recommends \
         curl ca-certificates gnupg tini git openssh-client \
     && curl -fsSL https://deb.nodesource.com/setup_26.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    && apt-get install -y --no-install-recommends nodejs=26.15.1-1nodesource1 \
     # npm 11.21.3 bundles fixed undici, but still uses tar 7's Node streams.
     # Apply the matching call-site migration until npm ships tar 8 itself.
     && npm install -g npm@11.21.3 \
