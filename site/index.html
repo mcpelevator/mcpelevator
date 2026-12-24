@@ -876,7 +876,7 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 44px; color: var(--i
         <div class="idx rv" style="--d:.15s">
           <h3>Operate</h3>
           <ul>
-            <li><b>Catalog</b>Browse the MCP Registry and Glama, pick a version, install after one review.</li>
+            <li><b>Catalog</b>Browse the official MCP Registry, mcp.tc (no directory API key) or Glama (API key required). Review supported installs before launch.</li>
             <li><b>Import a config</b>Paste an <code>mcpServers</code> file. Servers land disabled for review.</li>
             <li><b>Live logs and a playground</b>Stream a server's log and call any tool from a form.</li>
             <li><b>Clone and rename</b>Copy a server's setup in one click, or change its slug.</li>
@@ -1092,7 +1092,8 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 44px; color: var(--i
               <p class="note">Takes a standard <code>{"mcpServers": {…}}</code> file, stdio or remote. Imported servers start disabled so you can review them, mark keys as secret, then enable.</p>
             </div>
             <div class="panel" id="p-add-cat" role="tabpanel" aria-labelledby="t-add-cat" hidden>
-              <p style="margin-top:14px">Open <b>Workloads → Catalog</b>, search the MCP Registry or Glama, filter by npm, PyPI, OCI or remote, pick a version, fill in the keys it asks for, and install. Every install shows you the launch spec before it runs anything.</p>
+              <p style="margin-top:14px">Open <b>Workloads → Catalog</b> (or <b>Add server → Catalog</b>). The official MCP Registry is selected by default. Choose <b>mcp.tc</b> to search without a directory API key, or Glama for discovery with a configured API key. Filter by package type or remote endpoint; mcp.tc also offers <b>Registry filters</b> for version, updated-since, removed listings and results per page.</p>
+              <p>Review supported packages and endpoints, and fill in any credentials the chosen server needs. Glama entries require manual launch details, and removed listings cannot be installed. Every install shows you the launch spec before it runs anything.</p>
             </div>
           </div>
         </li>
