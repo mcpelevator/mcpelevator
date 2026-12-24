@@ -107,7 +107,7 @@ def _endpoints(*servers: Server) -> SimpleNamespace:
             (s.id, s.slug, f"up-{s.slug}", 49000 + i) for i, s in enumerate(servers)
         ],
         request_started=lambda _: None,  # a parked turn's hold (see _Supervisor)
-        request_finished=lambda _: None,
+        request_finished=lambda _, used=True: None,
     )
 
 

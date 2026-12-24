@@ -81,6 +81,44 @@ def tools_from_body(body: bytes) -> list[str]:
     return names
 
 
+# What a connected client sends to open its session, list what's there and keep the
+# connection alive. A bundle answers these itself or from its members' listings, so none
+# of them is a use of a member. Notifications are the same.
+_HOUSEKEEPING = frozenset({
+    "initialize", "server/discover", "ping", "logging/setLevel",
+    "tools/list", "prompts/list", "resources/list", "resources/templates/list",
+})
+
+
+def members_used(body: bytes | None, slugs: Iterable[str]) -> set[str] | None:
+    """The slugs of the group members a JSON-RPC request uses: the owners of the tools
+    it calls, and nobody for housekeeping (a ping, a listing, ``initialize``).
+
+    ``None`` when the body doesn't say, so the caller must assume every member: it wasn't
+    read or parsed, or it holds something whose member can't be told from its name (a
+    resource or prompt request, a client's answer to a server's request)."""
+    if not body or len(body) > MAX_PARSE_BYTES:
+        return None
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    entries = payload if isinstance(payload, list) else [payload]
+    if not entries or len(entries) > MAX_BATCH_NAMES:
+        return None
+    for entry in entries:
+        method = entry.get("method") if isinstance(entry, dict) else None
+        if not isinstance(method, str) or not (
+            method == "tools/call"
+            or method in _HOUSEKEEPING
+            or method.startswith("notifications/")
+        ):
+            return None
+    slugs = list(slugs)
+    hits = (split_namespaced(name, slugs) for name in tools_from_body(body))
+    return {hit[0] for hit in hits if hit is not None}
+
+
 def proxy_tools(method: str, path: str, body: bytes, *, rest_enabled: bool = True) -> list[str]:
     """The tools a ``/s/<slug>/<path>`` request invoked.
 

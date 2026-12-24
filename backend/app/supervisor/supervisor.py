@@ -231,15 +231,18 @@ class Supervisor:
             # member call): it waits in the frozen bridge's backlog until this wakes it.
             self.request_activation(server_id)
 
-    def request_finished(self, server_id: str) -> None:
+    def request_finished(self, server_id: str, *, used: bool = True) -> None:
         """The matching end of ``request_started``. Restarts the idle clock: the
-        window is measured from when the last stream CLOSED, not when it began."""
+        window is measured from when the last stream CLOSED, not when it began.
+        ``used=False`` leaves the clock alone, for a group request that held this
+        server up but didn't use it (a client's keepalive ping, another member's call)."""
         remaining = self._in_flight.get(server_id, 0) - 1
         if remaining > 0:
             self._in_flight[server_id] = remaining
         else:
             self._in_flight.pop(server_id, None)
-        self.mark_activity(server_id)
+        if used:
+            self.mark_activity(server_id)
 
     def session_opened(self, server_id: str, session_id: str) -> None:
         """A proxied response carried ``mcp-session-id``: that session is open (or still

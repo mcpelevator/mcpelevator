@@ -12,6 +12,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 from starlette.applications import Starlette
@@ -662,3 +663,71 @@ def test_startup_timeout_overrides_validate_and_inherit():
                 assert repo.get_server(session, srv["id"]).config_hash == before
         finally:
             client.delete(f"/api/servers/{srv['id']}", headers=LOOPBACK)
+
+
+_BOTH = {"one", "two"}
+
+
+@pytest.mark.parametrize(
+    ("payload", "renewed"),
+    [
+        # What a connected client sends to keep or set up its session. None of it uses a
+        # member, so a client that pings a group can't keep every member awake forever.
+        ({"id": 1, "method": "ping"}, set()),
+        ({"id": 1, "method": "initialize", "params": {}}, set()),
+        ({"id": 1, "method": "tools/list"}, set()),
+        ({"method": "notifications/initialized"}, set()),
+        # A tool call uses the one member that owns the tool.
+        ({"id": 1, "method": "tools/call", "params": {"name": "grp-one_echo"}}, {"one"}),
+        # A batch renews whatever its calls use, whatever rides along with them.
+        (
+            [
+                {"id": 1, "method": "ping"},
+                {"id": 2, "method": "tools/call", "params": {"name": "grp-two_echo"}},
+            ],
+            {"two"},
+        ),
+        # Requests whose member can't be told from the body still renew them all.
+        ({"id": 1, "method": "resources/read", "params": {"uri": "x://y"}}, _BOTH),
+        ({"id": 1, "result": {}}, _BOTH),
+        ("not an envelope", _BOTH),
+        ([], _BOTH),
+    ],
+)
+def test_group_request_renews_only_the_members_it_uses(monkeypatch, payload, renewed):
+    """Every mounted member is held in flight while a /g request runs, but only the
+    ones it used get their idle clock restarted when it ends."""
+    with TestClient(create_app()) as client:
+        ids = {
+            key: create_server(client, name=f"grp-{key}", auth="none")["id"]
+            for key in ("one", "two")
+        }
+        group = "keepalive-grp"
+        try:
+            r = client.put(
+                f"/api/groups/{group}", json={"members": list(ids.values())}, headers=LOOPBACK
+            )
+            assert r.status_code == 200, r.text
+            sup = client.app.state.supervisor
+            during: dict = {}
+            marked: set = set()
+
+            async def inner(scope, receive, send):
+                during.update({key: sup._in_flight.get(sid, 0) for key, sid in ids.items()})
+                await JSONResponse({})(scope, receive, send)
+
+            hub = client.app.state.groups
+            monkeypatch.setattr(hub, "app_for", lambda name: inner)
+            monkeypatch.setattr(
+                hub, "mounted_members", lambda name: {f"grp-{k}": sid for k, sid in ids.items()}
+            )
+            monkeypatch.setattr(sup, "mark_activity", marked.add)
+            r = client.post(f"/g/{group}/mcp", json=payload, headers=LOOPBACK)
+            assert r.status_code == 200, r.text
+            assert during == {"one": 1, "two": 1}
+            assert all(sup._in_flight.get(sid, 0) == 0 for sid in ids.values())
+            assert {key for key, sid in ids.items() if sid in marked} == renewed
+        finally:
+            client.delete(f"/api/groups/{group}", headers=LOOPBACK)
+            for sid in ids.values():
+                client.delete(f"/api/servers/{sid}", headers=LOOPBACK)

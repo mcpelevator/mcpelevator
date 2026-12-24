@@ -398,8 +398,9 @@ always-on). Idle servers report a passing `/api/health/{slug}` status (`"idle"`)
 load balancers don't eject a deliberately-sleeping endpoint. An idle server stays in
 its groups: a group (`/g`) lists its tools from the last time it started, and a call to
 one of them wakes that server alone, holding the call until it's ready. Listing a
-group's tools and calling another member's tools leave it asleep. Group traffic counts
-as activity for the members it reaches.
+group's tools and calling another member's tools leave it asleep. A tool call through a
+group counts as activity for the server that owns the tool only, and a client's pings and
+listings count for none.
 
 An open MCP session on `/s/<slug>` holds idle shutdown off. A client on a handshake-era
 protocol keeps a session (`mcp-session-id`) between calls, and stopping the bridge would

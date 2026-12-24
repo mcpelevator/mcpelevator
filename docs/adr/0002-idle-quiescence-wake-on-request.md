@@ -14,6 +14,12 @@ names, wakes the members that own them, holds the request until they're mounted,
 then serves it. Listing and other members' calls don't wake it, so a group never starts
 every member to answer one call. Resources and prompts of an idle member aren't listed
 until it's woken.
+
+A group request holds every running member in flight until it ends, but restarts the idle
+clock only of the members it used. A `tools/call` uses the tool's owner. A ping, a
+listing, `initialize` and notifications use nobody, so a client that pings a group on a
+timer doesn't keep all of it awake. Anything whose member the body doesn't name (a
+resource or prompt request, a body too large to read) counts for every member.
 Operator actions (stop, disable, delete, edit, retry) always override quiescence.
 
 An open handshake-era MCP session on `/s` also holds quiescence off. Such a session
