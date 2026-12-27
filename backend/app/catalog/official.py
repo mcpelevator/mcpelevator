@@ -232,9 +232,10 @@ class OfficialSource:
     label = "MCP Registry"
     install_support = "auto"
     attribution_url = None
-    # The registry filters by ``updated_since`` (status changes included), so after the
-    # first full pass each sync only pulls what changed.
+    # Hourly deltas are cheap, but a promoted older version may retain its old
+    # updatedAt when the latest is withdrawn (registry #2025/#2026).
     mirror_incremental = True
+    mirror_full_interval = 24 * 3600.0
 
     def __init__(self) -> None:
         self._cache = base.TTLCache()
@@ -316,20 +317,29 @@ class OfficialSource:
         	dict[str, Any]: The normalized detail record for the requested server version.
         """
         version = version or "latest"
-        # The mirror holds each server's latest version; registry metadata is immutable
-        # apart from its status, which the hourly sync keeps current.
-        local = await mirror.get(self.id, id)
-        if local is not None and version in ("latest", _unwrap(local)[0].get("version")):
-            return to_detail(local)
+        # Install review must check live moderation status. A cache can miss a
+        # withdrawn latest even after a successful incremental sync.
         url = f"{BASE_URL}/v0.1/servers/{quote(id, safe='')}/versions/{quote(version, safe='')}"
-
-        async def fetch() -> dict[str, Any]:
+        try:
             data = await base.get_json(http, url, {})
             if not isinstance(data, dict):
                 raise base.CatalogUpstreamError("unexpected detail response from the MCP Registry")
-            return to_detail(data)
-
-        return await base.cached(self._cache, f"detail:{id}:{version}", fetch)
+        except base.CatalogUpstreamError:
+            local = await mirror.get(self.id, id)
+            if local is None or version not in ("latest", _unwrap(local)[0].get("version")):
+                raise
+            # Keep cached metadata readable during outages, without suggesting
+            # an executable package or remote whose status cannot be verified.
+            detail = to_detail(local)
+            detail["drafts"] = []
+            detail["remotes"] = []
+            detail["manual_install"] = True
+            detail["notes"].append(
+                "The MCP Registry is unavailable; cached metadata only. "
+                "Retry when the registry is reachable to review an install."
+            )
+            return detail
+        return to_detail(data)
 
     async def list_versions(self, http: httpx.AsyncClient, *, id: str) -> list[str]:
         """List a server's published versions, the registry's ``isLatest`` one first."""

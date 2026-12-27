@@ -12,9 +12,11 @@ A catalog request resolves an upstream document into a deterministic, reviewable
 Built-in directory data is cached. `mirror.py` keeps a local copy
 of the official registry and Glama in `<data_dir>/catalog-mirror.db`, synced in the background on its
 source's `mirror_interval()`, because the MCP Registry promises no uptime and asks
-consumers to sync about hourly. Once a source has finished one full sync, its list and
-detail views read the copy; otherwise they go live, and `base.cached` serves the last good
-answer when a live fetch fails.
+consumers to sync about hourly. Once a source has finished one full sync, its list view
+reads the copy. The official registry uses hourly deltas and a daily full reconciliation
+to catch latest-version changes that deltas can miss. Official install details check live
+moderation status; if unavailable, matching cached metadata is returned without runnable
+drafts. Full syncs replace a source's browse copy only after every page succeeds.
 
 ## Layout
 

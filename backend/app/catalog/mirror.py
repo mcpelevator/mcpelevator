@@ -3,8 +3,8 @@
 The MCP Registry promises no uptime and asks consumers to sync about hourly and keep
 their own copy; Glama's API is built for the same pattern. So a background task pages
 through each source (``Source.mirror_pages``) on its ``mirror_interval`` and stores the
-raw records here. Once a source has finished one full sync, its list view and its
-detail view read from this copy, and the live API is only a fallback.
+raw records here. Once a source has finished one full sync, browsing reads from
+this copy. Sources can resolve install details live.
 
 This is a cache, not desired state: it lives in its own SQLite file next to the main
 database, holds nothing an operator wrote, and can be deleted at any time (the next
@@ -48,6 +48,20 @@ CREATE TABLE IF NOT EXISTS entry (
     PRIMARY KEY (source, id)
 );
 CREATE INDEX IF NOT EXISTS entry_order ON entry (source, rank, id);
+CREATE TABLE IF NOT EXISTS staged_entry (
+    source TEXT NOT NULL,
+    id TEXT NOT NULL,
+    rank INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    text TEXT NOT NULL,
+    raw TEXT NOT NULL,
+    gen INTEGER NOT NULL,
+    PRIMARY KEY (source, id)
+);
+CREATE TABLE IF NOT EXISTS full_sync (
+    source TEXT PRIMARY KEY,
+    started REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sync (
     source TEXT PRIMARY KEY,
     started REAL NOT NULL,
@@ -82,6 +96,17 @@ def _last_started(source: str) -> float | None:
     return row[0] if row else None
 
 
+def _last_full(source: str) -> float | None:
+    with _db() as conn:
+        row = conn.execute("SELECT started FROM full_sync WHERE source = ?", (source,)).fetchone()
+    return row[0] if row else None
+
+
+def _clear_stage(source: str) -> None:
+    with _db() as conn:
+        conn.execute("DELETE FROM staged_entry WHERE source = ?", (source,))
+
+
 def _like(term: str) -> str:
     escaped = term.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
@@ -107,18 +132,20 @@ def _get(source: str, id: str) -> dict | None:
 
 
 def _write(source: str, rows: list[MirrorRow], gen: int, rank: int | None) -> None:
-    """Upsert one page. ``rank`` is the page's starting position on a full sync; on an
-    incremental one it's None and new rows go to the end while known rows keep theirs."""
+    """Stage a full page or upsert an incremental page. ``rank`` is the page's starting
+    position on a full sync; otherwise new rows go to the end, known ranks stay put."""
     with _db() as conn:
         if rank is None:
             (rank,) = conn.execute(
                 "SELECT COALESCE(MAX(rank) + 1, 0) FROM entry WHERE source = ?", (source,)
             ).fetchone()
             keep = "rank"
+            table = "entry"
         else:
             keep = "excluded.rank"
+            table = "staged_entry"
         conn.executemany(
-            "INSERT INTO entry (source, id, rank, status, text, raw, gen) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            f"INSERT INTO {table} (source, id, rank, status, text, raw, gen) VALUES (?, ?, ?, ?, ?, ?, ?) "
             f"ON CONFLICT (source, id) DO UPDATE SET rank = {keep}, status = excluded.status, "
             "text = excluded.text, raw = excluded.raw, gen = excluded.gen",
             [
@@ -130,8 +157,18 @@ def _write(source: str, rows: list[MirrorRow], gen: int, rank: int | None) -> No
 
 def _finish(source: str, started: float, full: bool, gen: int) -> None:
     with _db() as conn:
-        if full:  # anything the full listing didn't return is gone upstream
-            conn.execute("DELETE FROM entry WHERE source = ? AND gen < ?", (source, gen))
+        if full:
+            # Publish the completed listing in one transaction, never a partially
+            # fetched generation (a failed refresh keeps the previous browse copy).
+            conn.execute("DELETE FROM entry WHERE source = ?", (source,))
+            conn.execute("INSERT INTO entry SELECT * FROM staged_entry WHERE source = ? AND gen = ?",
+                         (source, gen))
+            conn.execute("DELETE FROM staged_entry WHERE source = ?", (source,))
+            conn.execute(
+                "INSERT INTO full_sync (source, started) VALUES (?, ?) "
+                "ON CONFLICT (source) DO UPDATE SET started = excluded.started",
+                (source, started),
+            )
         conn.execute(
             "INSERT INTO sync (source, started, finished) VALUES (?, ?, ?) "
             "ON CONFLICT (source) DO UPDATE SET started = excluded.started, finished = excluded.finished",
@@ -173,15 +210,26 @@ async def sync(src: Source, http: httpx.AsyncClient) -> int:
     gen = int(started * 1000)
     last = await asyncio.to_thread(_last_started, src.id)
     full = last is None or not getattr(src, "mirror_incremental", False)
+    full_interval = getattr(src, "mirror_full_interval", None)
+    if not full and full_interval is not None:
+        last_full = await asyncio.to_thread(_last_full, src.id)
+        full = last_full is None or started - last_full >= full_interval
+    if full:
+        await asyncio.to_thread(_clear_stage, src.id)
     since = None
     if not full:
         since = datetime.fromtimestamp(last - _OVERLAP_S, UTC).isoformat().replace("+00:00", "Z")
     count = 0
-    async for rows in src.mirror_pages(http, since=since):
-        if rows:
-            await asyncio.to_thread(_write, src.id, rows, gen, count if full else None)
-            count += len(rows)
-    await asyncio.to_thread(_finish, src.id, started, full, gen)
+    try:
+        async for rows in src.mirror_pages(http, since=since):
+            if rows:
+                await asyncio.to_thread(_write, src.id, rows, gen, count if full else None)
+                count += len(rows)
+        await asyncio.to_thread(_finish, src.id, started, full, gen)
+    except Exception:
+        if full:
+            await asyncio.to_thread(_clear_stage, src.id)
+        raise
     return count
 
 
