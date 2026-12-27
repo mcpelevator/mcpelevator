@@ -924,10 +924,11 @@ installing posts the reviewed draft to `POST /api/servers` tagged `source=catalo
 
 The MCP Registry promises no uptime and asks consumers to sync about hourly and keep their
 own copy, so mcpelevator does: a background task mirrors the official registry and Glama into
-`<data_dir>/catalog-mirror.db` (the registry hourly and incrementally, Glama daily). Once a directory has synced, browsing and search read the local copy and keep
-working when the upstream is down. Until then, and for anything the mirror doesn't hold
-(an older version, say), requests go live, and a failed one falls back to the last good
-answer it cached. The file is a cache: delete it and the next sync rebuilds it.
+`<data_dir>/catalog-mirror.db` (the registry hourly and incrementally, with a daily full
+reconciliation; Glama daily). Once synced, browsing and search read the local copy even
+when upstream is down. Official Registry install review checks the live version and
+moderation status; during an outage matching cached metadata remains readable but does
+not produce runnable drafts. The file is a cache: delete it and the next sync rebuilds it.
 mcp.tc browse queries go to its live API with a short per-query cache; version and
 install detail are resolved live. The Catalog does not submit listings to mcp.tc.
 
