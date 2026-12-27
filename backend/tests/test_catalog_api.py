@@ -727,3 +727,149 @@ def test_mcptc_distinguishes_catalog_version_from_package_version(monkeypatch, p
     else:
         assert draft["args"] == ["-y", "@me/memory@1.0.0"]
         assert detail["notes"] == []
+
+
+async def test_official_withdrawn_latest_requires_fresh_review(monkeypatch, mirror_on):
+    """The registry can promote an old timestamp outside the incremental window."""
+    import httpx
+    from app.catalog import mirror
+
+    src = registry.SOURCES["official"]
+    name = "io.example/withdrawal"
+    current = _reg(name, version="2.0.0")
+    current["server"]["packages"] = [{"registryType": "npm", "identifier": "inert-fixture", "version": "2.0.0"}]
+    current["server"]["remotes"] = [{"type": "streamable-http", "url": "https://example.invalid/mcp"}]
+    previous = _reg(name, version="1.0.0")
+    current["server"]["packages"][0]["transport"] = {"type": "stdio"}
+    withdrawn = {**current, "_meta": {"io.modelcontextprotocol.registry/official": {
+        "status": "deleted", "isLatest": False}}}
+    removed = False
+
+    async def fake(http, url, params, headers=None):
+        if "/versions/" in url:
+            if url.endswith("/latest"):
+                return previous if removed else current
+            assert url.endswith("/2.0.0")
+            return withdrawn if removed else current
+        # No latest row has changed since the cursor after withdrawal.
+        return {"servers": ([] if params["updated_since"] else [previous]) if removed else [current],
+                "metadata": {}}
+
+    monkeypatch.setattr(base, "get_json", fake)
+    async with httpx.AsyncClient() as http:
+        await mirror.sync(src, http)
+        assert (await src.get_detail(http, id=name, version="2.0.0"))["drafts"][0]["installable"]
+        removed = True
+        assert await mirror.sync(src, http) == 0
+        assert (await src.list_servers(http, search=None, cursor=None, limit=10))["servers"][0]["version"] == "2.0.0"
+        exact = await src.get_detail(http, id=name, version="2.0.0")
+        assert exact["server"]["status"] == "deleted"
+        assert not exact["drafts"][0]["installable"]
+        assert not exact["drafts"][0]["command"]
+        assert exact["remotes"] == []
+        latest = await src.get_detail(http, id=name, version="latest")
+        assert latest["server"]["version"] == "1.0.0"
+
+        async def unavailable(http, url, params, headers=None):
+            raise base.CatalogUpstreamError("outage")
+
+        monkeypatch.setattr(base, "get_json", unavailable)
+        cached = await src.get_detail(http, id=name, version="2.0.0")
+        assert cached["server"]["version"] == "2.0.0"
+        assert cached["drafts"] == cached["remotes"] == []
+        assert cached["manual_install"]
+        assert any("cached metadata only" in note for note in cached["notes"])
+
+        async def not_found(http, url, params, headers=None):
+            req = httpx.Request("GET", url)
+            raise httpx.HTTPStatusError("not found", request=req,
+                                        response=httpx.Response(404, request=req))
+
+        monkeypatch.setattr(base, "get_json", not_found)
+        with pytest.raises(httpx.HTTPStatusError):
+            await src.get_detail(http, id=name, version="2.0.0")
+
+
+async def test_official_daily_reconciliation_preserves_last_good_on_failure(monkeypatch, mirror_on):
+    import httpx
+    from app.catalog import mirror
+
+    src = registry.SOURCES["official"]
+    name = "io.example/withdrawal"
+    gone = "io.example/fully-deleted"
+    current = _reg(name, version="2.0.0")
+    previous = _reg(name, version="1.0.0")
+    newest = _reg("io.example/new-publication", version="3.0.0")
+    calls = []
+    mode = "initial"
+
+    async def fake(http, url, params, headers=None):
+        calls.append(dict(params))
+        if mode == "initial":
+            return {"servers": [current, _reg(gone)], "metadata": {}}
+        if params["updated_since"]:
+            return {"servers": [newest], "metadata": {}}
+        if mode == "failure" and params["cursor"] == "next":
+            raise base.CatalogUpstreamError("interrupted full listing")
+        if mode == "failure":
+            return {"servers": [previous], "metadata": {"nextCursor": "next"}}
+        return {"servers": [previous, newest], "metadata": {}}
+
+    monkeypatch.setattr(base, "get_json", fake)
+    async with httpx.AsyncClient() as http:
+        await mirror.sync(src, http)
+        mode = "delta"
+        await mirror.sync(src, http)
+        assert calls[-1]["updated_since"]  # hourly incrementals still used
+        assert (await mirror.get(src.id, name))["server"]["version"] == "2.0.0"
+        assert (await mirror.get(src.id, newest["server"]["name"])) is not None
+
+        # The checkpoint is for full syncs, not incrementals. Simulate 24h elapsed.
+        with mirror._db() as conn:
+            conn.execute("UPDATE full_sync SET started = started - ?", (src.mirror_full_interval + 1,))
+        old_full = mirror._last_full(src.id)
+        old_started = mirror._last_started(src.id)
+        mode = "failure"
+        with pytest.raises(base.CatalogUpstreamError):
+            await mirror.sync(src, http)
+        assert calls[-1]["updated_since"] is None
+        assert mirror._last_full(src.id) == old_full
+        assert mirror._last_started(src.id) == old_started
+        assert (await mirror.get(src.id, name))["server"]["version"] == "2.0.0"
+        assert await mirror.get(src.id, gone) is not None
+
+        mode = "reconcile"
+        await mirror.sync(src, http)
+        assert calls[-1]["updated_since"] is None
+        assert (await mirror.get(src.id, name))["server"]["version"] == "1.0.0"
+        assert await mirror.get(src.id, gone) is None
+        assert mirror._last_full(src.id) > old_full
+        await mirror.sync(src, http)
+        assert calls[-1]["updated_since"]  # no hourly re-crawl
+
+
+async def test_official_existing_mirror_without_full_checkpoint_reconciles(monkeypatch, mirror_on):
+    import httpx
+    from app.catalog import mirror
+
+    src = registry.SOURCES["official"]
+    name = "io.example/old-cache"
+    calls = []
+    version = "2.0.0"
+
+    async def fake(http, url, params, headers=None):
+        calls.append(dict(params))
+        return {"servers": [_reg(name, version=version)], "metadata": {}}
+
+    monkeypatch.setattr(base, "get_json", fake)
+    async with httpx.AsyncClient() as http:
+        await mirror.sync(src, http)
+        # Simulate upgrading from the previous on-disk schema.
+        with mirror._db() as conn:
+            conn.execute("DROP TABLE full_sync")
+        version = "1.0.0"
+        await mirror.sync(src, http)
+        assert calls[-1]["updated_since"] is None
+        assert (await mirror.get(src.id, name))["server"]["version"] == version
+        await mirror.sync(src, http)
+        assert calls[-1]["updated_since"]
