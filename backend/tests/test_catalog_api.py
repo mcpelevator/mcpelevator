@@ -873,3 +873,98 @@ async def test_official_existing_mirror_without_full_checkpoint_reconciles(monke
         assert (await mirror.get(src.id, name))["server"]["version"] == version
         await mirror.sync(src, http)
         assert calls[-1]["updated_since"]
+
+
+@pytest.mark.parametrize("bad_metadata", [
+    None, "not-an-object", [], 0, False,
+    {"nextCursor": 0}, {"nextCursor": False}, {"nextCursor": []},
+    {"nextCursor": {"unexpected": "cursor"}}, {"nextCursor": "next"},
+])
+async def test_official_full_sync_rejects_invalid_pagination(monkeypatch, mirror_on, bad_metadata):
+    """A valid HTTP page is not proof the entire listing has been fetched."""
+    import httpx
+
+    from app.catalog import mirror
+
+    src = registry.SOURCES["official"]
+    name = "io.example/retained"
+    removed = "io.example/removed"
+    new = "io.example/new"
+    mode = "initial"
+    requested = []
+
+    async def fake(http, url, params, headers=None):
+        cursor = params["cursor"]
+        requested.append(cursor)
+        assert params["updated_since"] is None
+        if mode == "initial":
+            return {"servers": [_reg(name, "2.0.0"), _reg(removed)]}
+        if cursor is None:
+            return {"servers": [_reg(name, "1.0.0")], "metadata": {"nextCursor": "next"}}
+        assert cursor == "next"
+        # Fail explicitly if a repeated/non-string cursor is sent back upstream,
+        # instead of allowing the broken iterator to spin forever.
+        assert requested.count("next") == 1
+        return {"servers": [_reg(new)], "metadata": bad_metadata}
+
+    monkeypatch.setattr(base, "get_json", fake)
+    async with httpx.AsyncClient() as http:
+        await mirror.sync(src, http)
+        with mirror._db() as conn:
+            conn.execute("UPDATE full_sync SET started = started - ?", (src.mirror_full_interval + 1,))
+        old_full = mirror._last_full(src.id)
+        old_started = mirror._last_started(src.id)
+        mode = "refresh"
+        requested.clear()
+        with pytest.raises(base.CatalogUpstreamError):
+            await mirror.sync(src, http)
+        assert requested == [None, "next"]
+        assert mirror._last_full(src.id) == old_full
+        assert mirror._last_started(src.id) == old_started
+        assert (await mirror.get(src.id, name))["server"]["version"] == "2.0.0"
+        assert await mirror.get(src.id, removed) is not None
+        assert await mirror.get(src.id, new) is None
+        with mirror._db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM staged_entry WHERE source = ?", (src.id,)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("end_of_list", [
+    {}, {"metadata": {}}, {"metadata": {"nextCursor": None}},
+    {"metadata": {"nextCursor": ""}},
+])
+async def test_official_full_sync_accepts_documented_end_of_list(monkeypatch, mirror_on, end_of_list):
+    import httpx
+
+    from app.catalog import mirror
+
+    src = registry.SOURCES["official"]
+    mode = "initial"
+    seen = []
+    old = "io.example/remove"
+    new = "io.example/added"
+
+    async def fake(http, url, params, headers=None):
+        cursor = params["cursor"]
+        seen.append(cursor)
+        assert params["updated_since"] is None
+        if mode == "initial":
+            return {"servers": [_reg(old)]}
+        if cursor is None:
+            return {"servers": [_reg(new)], "metadata": {"nextCursor": "opaque+/="}}
+        assert cursor == "opaque+/="
+        return {"servers": [_reg("io.example/second")], **end_of_list}
+
+    monkeypatch.setattr(base, "get_json", fake)
+    async with httpx.AsyncClient() as http:
+        await mirror.sync(src, http)
+        with mirror._db() as conn:
+            conn.execute("UPDATE full_sync SET started = started - ?", (src.mirror_full_interval + 1,))
+        old_full = mirror._last_full(src.id)
+        mode = "refresh"
+        seen.clear()
+        assert await mirror.sync(src, http) == 2
+        assert seen == [None, "opaque+/="]
+        assert await mirror.get(src.id, old) is None
+        assert await mirror.get(src.id, new) is not None
+        assert await mirror.get(src.id, "io.example/second") is not None
+        assert mirror._last_full(src.id) > old_full
