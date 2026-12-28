@@ -250,6 +250,7 @@ class OfficialSource:
         self, http: httpx.AsyncClient, *, since: str | None
     ) -> AsyncIterator[list[base.MirrorRow]]:
         cursor = None
+        seen_cursors: set[str] = set()
         while True:
             data = await base.get_json(
                 http,
@@ -259,11 +260,23 @@ class OfficialSource:
             servers = data.get("servers") if isinstance(data, dict) else None
             if not isinstance(servers, list):
                 raise base.CatalogUpstreamError("unexpected list response from the MCP Registry")
+            # A malformed pagination envelope must not look like a completed
+            # crawl: a full sync would publish only the pages seen so far.
+            # The Registry allows omitted metadata and a null or empty cursor.
+            metadata = data.get("metadata", {})
+            if not isinstance(metadata, dict):
+                raise base.CatalogUpstreamError("invalid pagination metadata from the MCP Registry")
+            next_cursor = metadata.get("nextCursor")
+            if next_cursor is not None and not isinstance(next_cursor, str):
+                raise base.CatalogUpstreamError("invalid pagination cursor from the MCP Registry")
+            if next_cursor and next_cursor in seen_cursors:
+                raise base.CatalogUpstreamError("repeated pagination cursor from the MCP Registry")
             rows = [mirror_row(e) for e in servers if isinstance(e, dict)]
             yield [r for r in rows if r is not None]
-            cursor = _dict_or_empty(data.get("metadata")).get("nextCursor")
-            if not cursor:
+            if not next_cursor:
                 return
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
 
     async def list_servers(
         self, http: httpx.AsyncClient, *, search: str | None, cursor: str | None, limit: int | None
