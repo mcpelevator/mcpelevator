@@ -968,3 +968,66 @@ async def test_official_full_sync_accepts_documented_end_of_list(monkeypatch, mi
         assert await mirror.get(src.id, new) is not None
         assert await mirror.get(src.id, "io.example/second") is not None
         assert mirror._last_full(src.id) > old_full
+
+
+@pytest.mark.parametrize("bad_entry", [
+    None, "not-an-object", [], {}, {"server": {}},
+    {"server": {"name": ""}}, {"server": {"name": "  "}},
+    {"server": {"name": 123}}, {"server": None},
+])
+async def test_official_full_sync_rejects_invalid_members(monkeypatch, mirror_on, bad_entry):
+    """A malformed member must not make a partial snapshot look complete."""
+    import httpx
+
+    from app.catalog import mirror
+
+    src = registry.SOURCES["official"]
+    retained = _reg("io.example/retained", "2.0.0")
+    removed = _reg("io.example/removed")
+    new = _reg("io.example/new")
+    mode = "initial"
+    requested = []
+
+    async def fake(http, url, params, headers=None):
+        cursor = params["cursor"]
+        requested.append(cursor)
+        assert params["updated_since"] is None
+        if mode == "initial":
+            return {"servers": [retained, removed]}
+        if cursor is None:
+            return {"servers": [_reg("io.example/retained", "1.0.0")],
+                    "metadata": {"nextCursor": "next"}}
+        assert cursor == "next"
+        return {"servers": [new, bad_entry] if mode == "invalid" else [],
+                "metadata": {"nextCursor": None}}
+
+    monkeypatch.setattr(base, "get_json", fake)
+    async with httpx.AsyncClient() as http:
+        await mirror.sync(src, http)
+        with mirror._db() as conn:
+            conn.execute("UPDATE full_sync SET started = started - ?", (src.mirror_full_interval + 1,))
+        old_full = mirror._last_full(src.id)
+        old_started = mirror._last_started(src.id)
+        mode = "invalid"
+        requested.clear()
+        with pytest.raises(base.CatalogUpstreamError):
+            await mirror.sync(src, http)
+        assert requested == [None, "next"]
+        assert mirror._last_full(src.id) == old_full
+        assert mirror._last_started(src.id) == old_started
+        assert await mirror.get(src.id, "io.example/retained") == retained
+        assert await mirror.get(src.id, "io.example/removed") == removed
+        assert await mirror.get(src.id, "io.example/new") is None
+        with mirror._db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM staged_entry WHERE source = ?", (src.id,)).fetchone()[0] == 0
+
+        # A genuinely empty terminal page is valid: the completed snapshot
+        # replaces the old one and really removes the absent record.
+        mode = "valid"
+        requested.clear()
+        assert await mirror.sync(src, http) == 1
+        assert requested == [None, "next"]
+        assert await mirror.get(src.id, "io.example/removed") is None
+        assert (await mirror.get(src.id, "io.example/retained"))["server"]["version"] == "1.0.0"
+        assert mirror._last_full(src.id) > old_full
+        assert mirror._last_started(src.id) > old_started
