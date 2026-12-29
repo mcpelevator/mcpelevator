@@ -271,6 +271,15 @@ class OfficialSource:
                 raise base.CatalogUpstreamError("invalid pagination cursor from the MCP Registry")
             if next_cursor and next_cursor in seen_cursors:
                 raise base.CatalogUpstreamError("repeated pagination cursor from the MCP Registry")
+            if since is None:
+                # A full snapshot replaces the browse copy. Reject unidentifiable
+                # members instead of silently dropping them and deleting cached rows.
+                # Keep accepting bare server documents, as _unwrap does elsewhere.
+                for entry in servers:
+                    server = entry.get("server", entry) if isinstance(entry, dict) else None
+                    name = server.get("name") if isinstance(server, dict) else None
+                    if not isinstance(name, str) or not name.strip():
+                        raise base.CatalogUpstreamError("invalid server entry from the MCP Registry")
             rows = [mirror_row(e) for e in servers if isinstance(e, dict)]
             yield [r for r in rows if r is not None]
             if not next_cursor:
