@@ -232,9 +232,10 @@ class OfficialSource:
     label = "MCP Registry"
     install_support = "auto"
     attribution_url = None
-    # The registry filters by ``updated_since`` (status changes included), so after the
-    # first full pass each sync only pulls what changed.
+    # Hourly deltas are cheap, but a promoted older version may retain its old
+    # updatedAt when the latest is withdrawn (registry #2025/#2026).
     mirror_incremental = True
+    mirror_full_interval = 24 * 3600.0
 
     def __init__(self) -> None:
         self._cache = base.TTLCache()
@@ -249,6 +250,7 @@ class OfficialSource:
         self, http: httpx.AsyncClient, *, since: str | None
     ) -> AsyncIterator[list[base.MirrorRow]]:
         cursor = None
+        seen_cursors: set[str] = set()
         while True:
             data = await base.get_json(
                 http,
@@ -258,11 +260,32 @@ class OfficialSource:
             servers = data.get("servers") if isinstance(data, dict) else None
             if not isinstance(servers, list):
                 raise base.CatalogUpstreamError("unexpected list response from the MCP Registry")
+            # A malformed pagination envelope must not look like a completed
+            # crawl: a full sync would publish only the pages seen so far.
+            # The Registry allows omitted metadata and a null or empty cursor.
+            metadata = data.get("metadata", {})
+            if not isinstance(metadata, dict):
+                raise base.CatalogUpstreamError("invalid pagination metadata from the MCP Registry")
+            next_cursor = metadata.get("nextCursor")
+            if next_cursor is not None and not isinstance(next_cursor, str):
+                raise base.CatalogUpstreamError("invalid pagination cursor from the MCP Registry")
+            if next_cursor and next_cursor in seen_cursors:
+                raise base.CatalogUpstreamError("repeated pagination cursor from the MCP Registry")
+            if since is None:
+                # A full snapshot replaces the browse copy. Reject unidentifiable
+                # members instead of silently dropping them and deleting cached rows.
+                # Keep accepting bare server documents, as _unwrap does elsewhere.
+                for entry in servers:
+                    server = entry.get("server", entry) if isinstance(entry, dict) else None
+                    name = server.get("name") if isinstance(server, dict) else None
+                    if not isinstance(name, str) or not name.strip():
+                        raise base.CatalogUpstreamError("invalid server entry from the MCP Registry")
             rows = [mirror_row(e) for e in servers if isinstance(e, dict)]
             yield [r for r in rows if r is not None]
-            cursor = _dict_or_empty(data.get("metadata")).get("nextCursor")
-            if not cursor:
+            if not next_cursor:
                 return
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
 
     async def list_servers(
         self, http: httpx.AsyncClient, *, search: str | None, cursor: str | None, limit: int | None
@@ -316,20 +339,29 @@ class OfficialSource:
         	dict[str, Any]: The normalized detail record for the requested server version.
         """
         version = version or "latest"
-        # The mirror holds each server's latest version; registry metadata is immutable
-        # apart from its status, which the hourly sync keeps current.
-        local = await mirror.get(self.id, id)
-        if local is not None and version in ("latest", _unwrap(local)[0].get("version")):
-            return to_detail(local)
+        # Install review must check live moderation status. A cache can miss a
+        # withdrawn latest even after a successful incremental sync.
         url = f"{BASE_URL}/v0.1/servers/{quote(id, safe='')}/versions/{quote(version, safe='')}"
-
-        async def fetch() -> dict[str, Any]:
+        try:
             data = await base.get_json(http, url, {})
             if not isinstance(data, dict):
                 raise base.CatalogUpstreamError("unexpected detail response from the MCP Registry")
-            return to_detail(data)
-
-        return await base.cached(self._cache, f"detail:{id}:{version}", fetch)
+        except base.CatalogUpstreamError:
+            local = await mirror.get(self.id, id)
+            if local is None or version not in ("latest", _unwrap(local)[0].get("version")):
+                raise
+            # Keep cached metadata readable during outages, without suggesting
+            # an executable package or remote whose status cannot be verified.
+            detail = to_detail(local)
+            detail["drafts"] = []
+            detail["remotes"] = []
+            detail["manual_install"] = True
+            detail["notes"].append(
+                "The MCP Registry is unavailable; cached metadata only. "
+                "Retry when the registry is reachable to review an install."
+            )
+            return detail
+        return to_detail(data)
 
     async def list_versions(self, http: httpx.AsyncClient, *, id: str) -> list[str]:
         """List a server's published versions, the registry's ``isLatest`` one first."""
