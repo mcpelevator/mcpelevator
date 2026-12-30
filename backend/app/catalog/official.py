@@ -167,6 +167,15 @@ def to_detail(
             d["args"] = []
             d["env"] = {}
         notes.append(reason)
+    elif status == "deprecated":
+        # The latest flag and deprecation are independent. Surface the selected
+        # version's status in the install review, even for an older version picked
+        # from an active card or a remote-only server. Keep the choice installable.
+        selected = f"Version {version}" if version not in (None, "") else "This version"
+        notes.append(
+            f"{selected} is deprecated in the registry. Review the version history "
+            "for an active alternative before choosing to install."
+        )
 
     return {
         "source": source,
