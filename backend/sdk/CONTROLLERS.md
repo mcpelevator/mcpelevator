@@ -100,8 +100,9 @@ Return `"followUp": true` on a `ready` outcome, from a sync or from a later drif
 
 - The gateway keeps only the returned `state`. Status, message, routes and everything else in the outcome are ignored, so a failed or slow follow-up can't close a route.
 - The deadline is 30 seconds or half the declared interval, whichever is shorter. A follow-up that runs out of time loses its state, so stop early and ask again on the next drift check.
+- `continuation` is always empty here, because the sync pass already used it.
 - Record failures in `state` and back off. A request to an idle server wakes it.
-- Each `registry` entry gains `tools`, a fingerprint of the target's last known tools. Compare it with the one you saved to see that the tools changed. It's empty while they aren't known, such as when a server is disabled or starting. A server that reports no tools still has one. A group's covers only the members the group serves. A new fingerprint doesn't close routes or start a pass by itself. The next drift check carries it.
+- Each `registry` entry gains `tools`, a fingerprint of the target's last known tools. Compare it with the one you saved to see that the tools changed. It's empty while they aren't known, such as when a server is disabled or starting. A server that reports no tools still has one. A group's covers only the members whose tools the group lists. A new fingerprint doesn't close routes or start a pass by itself. The next drift check carries it.
 
 Workers need no new adapter, because the action and `followUp` are ordinary fields.
 

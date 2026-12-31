@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 from app import sealed
+from app.account_setup.runtime import profile_key
 from app.config import get_settings
 from app.db import get_engine, repo
 from app.db.models import Server, ServerRuntime
@@ -81,15 +82,17 @@ def with_tools(session, view):
     Kept out of ``registry_view``: its signature closes the routes when it changes."""
     known, unknown, servable = {}, set(), set()
     default = runtime_settings.default_auth_provider(session)
-    rows = session.exec(select(Server.id, Server.slug, Server.mcp_http, Server.auth_provider,
-                               ServerRuntime.state, ServerRuntime.tools)
+    rows = session.exec(select(Server, ServerRuntime.state, ServerRuntime.tools)
                         .outerjoin(ServerRuntime, ServerRuntime.server_id == Server.id).where(Server.enabled))
-    for sid, slug, mcp_http, auth, state, tools in rows:
-        if mountable((mcp_http, auth), default):
+    for server, state, tools in rows:
+        sid = server.id
+        # While idle, a group stops listing a member whose tools are checked per request.
+        unlisted = state == "idle" and (server.tool_policies or profile_key(server))
+        if mountable((server.mcp_http, server.auth_provider), default) and not unlisted:
             servable.add(sid)
         # An empty list is an answer only from a server that finished starting.
         if tools or state in ("running", "idle"):
-            known[sid] = signature([slug, tools or []])
+            known[sid] = signature([server.slug, tools or []])
         elif state != "failed":
             unknown.add(sid)
     prints = {sid: known.get(sid, "") for sid in view}
@@ -216,9 +219,12 @@ async def follow_up(identity, item, contribution, params, state, revision):
     """Tell an opted-in worker that its routes are open. Only its private state is kept.
 
     Runs after the result is committed, so whatever happens here can't close a route."""
+    params = {**params, "action": "published", "state": state, "approval": ""}
+    if "continuation" in params:
+        params["continuation"] = ""  # The sync pass already used it, and it's single use.
     try:
         outcome = await dispatch(
-            item, {**params, "action": "published", "state": state, "approval": ""},
+            item, params,
             # The lease outlives the next drift check by seconds, so finish well before it.
             deadline=min(30, contribution.interval / 2),
         )

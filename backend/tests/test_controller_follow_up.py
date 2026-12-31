@@ -74,6 +74,26 @@ def test_failed_follow_up_leaves_the_published_result_alone(follower, monkeypatc
     assert "secret-detail" not in caplog.text
 
 
+def test_follow_up_never_receives_the_consumed_continuation(tmp_path, monkeypatch):
+    client, server = setup(tmp_path, monkeypatch, {**FORM, "followUpVersion": 1, "continuationVersion": 1})
+    seen = []
+
+    async def worker(_, params, *, before_write=None, **__):
+        if before_write:
+            before_write()
+        seen.append((params["action"], params["continuation"]))
+        if not params["state"]:
+            return Outcome(status="progress", message="Prepared", state={"create": 1}, continuation="d" * 64)
+        return ready(server, params["state"], params["action"] == "sync")
+
+    monkeypatch.setattr(controllers, "dispatch", worker)
+    with client:
+        for _ in range(2):
+            client.post(CONTROL + "/sync", json={}).raise_for_status()
+    # The background scheduler can win either pass, so check the calls and not who made them.
+    assert seen[:3] == [("sync", ""), ("sync", "d" * 64), ("published", "")]
+
+
 def test_undeclared_follow_up_fails_closed(tmp_path, monkeypatch):
     client, server = setup(tmp_path, monkeypatch, FORM)
     seen = []
@@ -124,6 +144,25 @@ def test_tool_fingerprints_follow_the_last_known_tools(follower):
     # A disabled or failed member is simply absent from its group.
     assert prints([{"name": "a"}], enabled=False)[0] == "" == prints([], "failed")[0]
     assert prints([], "failed")[1]
+
+
+def test_group_fingerprint_drops_an_idle_member_the_group_stops_listing(follower):
+    client, server = follower
+    client.put("/api/groups/lab", json={"members": [server["id"]]}).raise_for_status()
+
+    def group(state, policies):
+        with Session(get_engine()) as session:
+            row = repo.get_server(session, server["id"])
+            row.enabled, row.tool_policies = True, policies
+            repo.upsert_runtime(session, server["id"], state=state, tools=[{"name": "a"}])
+            session.commit()
+            described = controllers.with_tools(session, controllers.registry_view(session))
+        return next(v["tools"] for k, v in described.items() if k.startswith("group:lab:"))
+
+    assert group("idle", None) == group("running", None)
+    # The live bridge checks tool policies per request, so the group can't list these while idle.
+    policies = [{"id": "org.example/policy"}]
+    assert group("idle", policies) not in ("", group("running", policies))
 
 
 def test_group_fingerprint_covers_only_the_members_it_serves(follower):
