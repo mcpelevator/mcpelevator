@@ -8,7 +8,7 @@
 	let { id }: { id: string } = $props();
 	type Field = { key: string; kind: 'text' | 'lines' | 'secret'; stage: string; label: string; hint: string; dependsOn?: string; default?: string; advanced?: boolean };
 	type Panel = {
-		form: { title: string; fields: Field[]; hostnameOptionsFrom?: string; modes: Record<string, string>; oauth?: {label: string; scopes: string[]; optionalScopes: string[]} };
+		form: { title: string; fields: Field[]; hostnameOptionsFrom?: string; modes: Record<string, string>; oauth?: {label: string; scopes: string[]; optionalScopes: string[]; client?: {id: string; redirect: string} | null} };
 		oauthConnected?: boolean;
 		registry: Record<string, { name: string; path: string }>;
 		hostname?: string; config?: Record<string,string>; targets?: Record<string,string>;
@@ -24,6 +24,10 @@
 	let progressive = $derived(panel?.form.hostnameOptionsFrom || panel?.form.fields.some(f => f.dependsOn));
 	let hasSecret = $derived(panel?.form.fields.some(f => f.kind === 'secret'));
 	let canDiscover = $derived(panel?.oauthConnected || panel?.bound?.length || (!panel?.form.oauth && !hasSecret));
+	// The publisher's own OAuth client: connecting then needs no token or registration.
+	let builtIn = $derived(panel?.form.oauth?.client);
+	// Sets only the starting state. An `open` attribute would fold the section again on every poll.
+	const unfold = (open: () => unknown) => (el: HTMLDetailsElement) => { el.open = !!untrack(open); };
 	let hostname = $state('');
 	let config = $state<Record<string,string>>({});
 	let targets = $state<Record<string,string>>({});
@@ -165,7 +169,7 @@
 				await refresh(true);
 			} else if (action === 'options' && revision) {
 				await discover();
-			} else if (['save','connect','credential','options'].includes(action) && panel) {
+			} else if (['save','connect','connect-builtin','credential','options'].includes(action) && panel) {
 				const selected = currentTargets(panel, targets);
 				// Discovery on a fresh installation needs a hostname-free draft revision.
 				const setup = progressive && action !== 'save'
@@ -176,7 +180,10 @@
 					body:JSON.stringify(setup)});
 				credentials = {};
 				revision = panel.revision ?? '';
-				if (action === 'connect') {
+				if (action === 'connect-builtin' && panel.form.oauth?.client) {
+					// The provider's consent screen lists each permission and lets the person decline the optional ones.
+					await connectAccount(id, revision, '', panel.form.oauth.optionalScopes, panel.form.oauth.client);
+				} else if (action === 'connect') {
 					await connectAccount(id, revision, clientId.trim(), optionalScopes);
 				} else if (action === 'credential' || action === 'options') {
 					await discover();
@@ -192,7 +199,7 @@
 			}
 		} catch (e) {
 			error = errorMessage(e);
-			if (['save','connect','credential','options'].includes(action) && (e as {status?: number})?.status === 409) conflict = true;
+			if (['save','connect','connect-builtin','credential','options'].includes(action) && (e as {status?: number})?.status === 409) conflict = true;
 		}
 		finally { busy = false; }
 	}
@@ -222,6 +229,8 @@
 	$effect(() => { if (panel) noteStatus(id, panel.status); });
 	onDestroy(() => { latest++; clearInterval(timer); });
 </script>
+
+{#snippet connected()}<span class="pill ml-1" style="--tone: var(--color-state-running)"><span class="dot"></span>Connected</span>{/snippet}
 
 {#snippet form_field(field: Field)}
 						<div class="field" class:sm:col-span-2={field.kind === 'lines'}>
@@ -305,13 +314,23 @@
 		{#if stage === 'setup'}
 			{@const ready = !progressive || canDiscover || !!panel.hostname}
 			{#each [['connection', ''], ['policy', 'Who can sign in']] as [part, heading]}
-				{@const fields = panel.form.fields.filter(f => f.stage === part && (ready || f.kind === 'secret'))}
+				{@const connection = part === 'connection'}
+				{@const fields = panel.form.fields.filter(f => f.stage === part && !(builtIn && connection && f.kind === 'secret')
+					&& (ready || (connection && f.kind === 'secret')))}
+				{#if connection && builtIn && panel.form.oauth}
+					<div class="flex flex-wrap items-center gap-3">
+						<button class={panel.oauthConnected ? 'btn-quiet' : 'btn-primary'} disabled={busy || (!progressive && !hostname)}
+							onclick={() => operate('connect-builtin')}>{panel.oauthConnected ? 'Reconnect account' : panel.form.oauth.label}</button>
+						{#if panel.oauthConnected}{@render connected()}
+						{:else}<p class="text-sm text-[var(--color-ink-muted)]">Sign in and choose the account to use. You'll review the permissions there.</p>{/if}
+					</div>
+				{/if}
 				{#if fields.length || (part === 'connection' && ready)}
 				<fieldset class="grid gap-x-4 gap-y-3 sm:grid-cols-2" disabled={busy}>
 					<legend class={heading ? 'mb-1 text-xs font-medium text-[var(--color-ink-muted)]' : 'sr-only'}>{heading || 'Connection'}</legend>
 					{#each fields.filter(f => !f.advanced) as field (field.key)}{@render form_field(field)}{/each}
 					{#if fields.some(f => f.advanced)}
-						<details class="sm:col-span-2" open={fields.some(f => f.advanced && config[f.key]) || undefined}>
+						<details class="sm:col-span-2" {@attach unfold(() => fields.some(f => f.advanced && config[f.key]))}>
 							<summary class="cursor-pointer text-xs font-medium text-[var(--color-ink-muted)]">More options</summary>
 							<div class="mt-3 grid gap-x-4 gap-y-3 sm:grid-cols-2">
 								{#each fields.filter(f => f.advanced) as field (field.key)}{@render form_field(field)}{/each}
@@ -335,10 +354,14 @@
 						<button class="link self-start" disabled={busy} onclick={() => operate('discover')}>Refresh lists</button>
 					{/if}
 					{#if panel.form.oauth}
-						<details class="rounded-[var(--radius-lg)] border border-[var(--color-line)]" open={panel.oauthConnected || undefined}>
-							<summary class="cursor-pointer px-3 py-2 text-sm font-medium">Or sign in with an OAuth client {#if panel.oauthConnected}<span class="pill ml-1" style="--tone: var(--color-state-running)"><span class="dot"></span>Connected</span>{/if}</summary>
+						<details class="rounded-[var(--radius-lg)] border border-[var(--color-line)]" {@attach unfold(() => panel?.oauthConnected && !builtIn)}>
+							<summary class="cursor-pointer px-3 py-2 text-sm font-medium">{builtIn ? 'Other ways to connect' : 'Or sign in with an OAuth client'} {#if panel.oauthConnected && !builtIn}{@render connected()}{/if}</summary>
 							<fieldset class="space-y-3 border-t border-[var(--color-line)] p-3" disabled={busy}>
 								<legend class="sr-only">Account sign-in</legend>
+								{#if builtIn}
+									{#each panel.form.fields.filter(f => f.stage === 'connection' && f.kind === 'secret') as field (field.key)}{@render form_field(field)}{/each}
+									<p class="text-xs font-medium text-[var(--color-ink-muted)]">Or use your own OAuth client</p>
+								{/if}
 								<div class="field">
 									<span class="text-xs font-medium text-[var(--color-ink-muted)]">Register a PKCE client with this callback URL</span>
 									<code class="break-all rounded-md bg-[var(--color-surface-2)] px-2 py-1.5 font-mono text-xs">{window.location.origin + callbackPath}</code>
@@ -348,7 +371,7 @@
 								{#each panel.form.oauth.optionalScopes as scope}
 									<label class="flex items-center gap-2 text-sm"><input type="checkbox" class="accent-[var(--color-accent)]" value={scope} bind:group={optionalScopes} /> {scope}</label>
 								{/each}
-								<button class="btn-quiet" disabled={(!progressive && !hostname) || !clientId.trim()} onclick={() => operate('connect')}>{panel.form.oauth.label}</button>
+								<button class="btn-quiet" disabled={(!progressive && !hostname) || !clientId.trim()} onclick={() => operate('connect')}>{builtIn ? 'Connect with your client' : panel.form.oauth.label}</button>
 							</fieldset>
 						</details>
 					{/if}

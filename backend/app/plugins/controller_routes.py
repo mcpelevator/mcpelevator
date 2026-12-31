@@ -12,7 +12,7 @@ from app.db import get_engine, repo
 from app.lifecycle.store import record_change
 from app.plugins import controller_oauth
 from app.plugins import controllers as engine
-from app.plugins.controller_contract import Host, Key, Model, Short
+from app.plugins.controller_contract import ClientId, Host, Key, Model, Short
 from app.plugins.recipes import pin_key
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -239,7 +239,8 @@ async def forget_configuration(
 
 
 class OAuthStart(Model):
-    clientId: str = Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9._~-]+$")
+    # Omitted to use the package's built-in client.
+    clientId: ClientId | None = None
     optionalScopes: list[Short] = Field(default_factory=list, max_length=48)
     revision: Short
 

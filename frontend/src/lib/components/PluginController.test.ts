@@ -252,3 +252,55 @@ it('prefills declared defaults and suggests a hostname under the only zone', asy
 		expect(target.querySelector('select')!.value).toBe('z1');
 	} finally { await unmount(instance); }
 });
+
+it('connects through the built-in client without a token or client ID', async () => {
+	const panel = {
+		form: {title:'Edge', fields:[
+			{key:'apiToken', kind:'secret', stage:'connection', label:'API credential'},
+			{key:'account', kind:'text', stage:'connection', label:'Account'},
+			{key:'zone', kind:'text', stage:'connection', label:'Zone', dependsOn:'account'},
+			{key:'portalToken', kind:'secret', stage:'policy', advanced:true, label:'Portal token'}
+		], modes:{token:'Scoped token'}, oauth:{label:'Connect with Edge', scopes:['a.read'], optionalScopes:['b.write'],
+			client:{id:'publisher', redirect:'https://publisher.example/connect/'}}},
+		registry:{}, targets:{}, config:{}, revision:'r1'
+	};
+	api.request.mockReset().mockImplementation(async (path: string) => {
+		if (path.endsWith('/oauth/start')) throw new Error('stop before leaving the page');
+		return panel;
+	});
+	const target = document.createElement('div');
+	document.body.append(target);
+	const instance = mount(PluginController,{target,props:{id:'org.example/edge'}});
+	try {
+		click(target, 'Manage integration');
+		await vi.waitFor(() => expect(target.textContent).toContain('Connect with Edge'));
+		// Everything else waits behind the button or the folded alternatives.
+		expect(target.textContent).not.toContain('Portal token');
+		expect(target.querySelector('input[type=password]')?.closest('details')?.open).toBe(false);
+		click(target, 'Connect with Edge');
+		await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith('/settings/plugins/org.example/edge/controller/oauth/start',
+			expect.objectContaining({body:JSON.stringify({revision:'r1', optionalScopes:['b.write']})})));
+	} finally { await unmount(instance); target.remove(); }
+});
+
+it('keeps an opened section open when the panel polls', async () => {
+	vi.useFakeTimers();
+	const panel = () => ({
+		form: {title:'Edge', fields:[{key:'extra', kind:'text', stage:'policy', advanced:true, label:'Extra'}], modes:{token:'Scoped token'},
+			oauth:{label:'Connect', scopes:['a'], optionalScopes:[]}}, registry:{}, config:{}
+	});
+	api.request.mockReset().mockImplementation(async () => panel());
+	const target = document.createElement('div');
+	document.body.append(target);
+	const instance = mount(PluginController,{target,props:{id:'org.example/edge'}});
+	try {
+		click(target, 'Manage integration');
+		await vi.waitFor(() => expect(target.querySelectorAll('details')).toHaveLength(2));
+		target.querySelectorAll('details').forEach(d => { expect(d.open).toBe(false); d.open = true; });
+		const calls = api.request.mock.calls.length;
+		await vi.advanceTimersByTimeAsync(5100);
+		flushSync();
+		expect(api.request.mock.calls.length).toBeGreaterThan(calls);
+		expect(Array.from(target.querySelectorAll('details'), d => d.open)).toEqual([true, true]);
+	} finally { await unmount(instance); target.remove(); vi.useRealTimers(); }
+});

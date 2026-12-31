@@ -36,6 +36,16 @@ class FormField(Model):
 Scope = Annotated[str, Field(pattern=r"^[\x21\x23-\x5b\x5d-\x7e]{1,96}$")]
 
 
+ClientId = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9._~-]+$")]
+
+
+class OAuthClient(Model):
+    """The publisher's own public client. Its page sends the browser back to this gateway."""
+
+    id: ClientId
+    redirect: Short
+
+
 class OAuthBinding(Model):
     version: Literal[1]
     label: Short
@@ -45,10 +55,11 @@ class OAuthBinding(Model):
     token: Short
     scopes: list[Scope] = Field(min_length=1, max_length=48)
     optionalScopes: list[Scope] = Field(default_factory=list, max_length=48)
+    client: OAuthClient | None = None
 
     @model_validator(mode="after")
     def fixed_endpoints(self):
-        for value in (self.authorize, self.token):
+        for value in (self.authorize, self.token, *([self.client.redirect] if self.client else [])):
             url = urlsplit(value)
             if (url.scheme != "https" or not url.hostname or url.username is not None
                     or url.password is not None or url.query or url.fragment
