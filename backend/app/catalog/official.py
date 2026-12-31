@@ -172,10 +172,19 @@ def to_detail(
         # version's status in the install review, even for an older version picked
         # from an active card or a remote-only server. Keep the choice installable.
         selected = f"Version {version}" if version not in (None, "") else "This version"
-        notes.append(
-            f"{selected} is deprecated in the registry. Review the version history "
-            "for an active alternative before choosing to install."
-        )
+        meta = _dict_or_empty(_dict_or_empty(entry.get("_meta")).get(meta_key))
+        message = meta.get("statusMessage")
+        if isinstance(message, str) and message.strip():
+            # The publisher's own reason, usually where the server moved or which
+            # version replaces it. A deprecated latest rarely has an active sibling.
+            notes.append(
+                f"{selected} is deprecated in the registry. The publisher says: {message.strip()}"
+            )
+        else:
+            notes.append(
+                f"{selected} is deprecated in the registry. Review the version history "
+                "for an active alternative before choosing to install."
+            )
 
     return {
         "source": source,

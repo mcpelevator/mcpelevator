@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from conftest import LOOPBACK
 
-from app.catalog import base, registry
+from app.catalog import base, official, registry
 from app.config import get_settings
 from app.main import app
 
@@ -278,6 +278,23 @@ def test_official_install_review_warns_for_exact_deprecated_version(monkeypatch,
             else:
                 assert detail["drafts"][0]["installable"]
                 assert detail["drafts"][0]["args"] == ["-y", f"inert-fixture@{expected}"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (" Superseded by 2.0.0. ", "The publisher says: Superseded by 2.0.0."),
+        (None, "Review the version history"),
+        ("  ", "Review the version history"),
+        ({"text": "malformed"}, "Review the version history"),
+    ],
+)
+def test_official_deprecated_note_carries_the_publishers_reason(message, expected):
+    entry = _reg("io.example/moved", version="1.0.0", status="deprecated")
+    entry["_meta"]["io.modelcontextprotocol.registry/official"]["statusMessage"] = message
+    (note,) = official.to_detail(entry)["notes"]
+    assert note.startswith("Version 1.0.0 is deprecated in the registry. ")
+    assert expected in note
 
 
 _OCI_DETAIL = {
