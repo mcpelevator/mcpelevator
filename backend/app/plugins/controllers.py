@@ -80,27 +80,27 @@ def with_tools(session, view):
     """Add a fingerprint of each target's last known tools, "" while they aren't known.
 
     Kept out of ``registry_view``: its signature closes the routes when it changes."""
-    known, unknown, servable = {}, set(), set()
+    prints, listed, settling = dict.fromkeys(view, ""), {}, set()
     default = runtime_settings.default_auth_provider(session)
     rows = session.exec(select(Server, ServerRuntime.state, ServerRuntime.tools)
                         .outerjoin(ServerRuntime, ServerRuntime.server_id == Server.id).where(Server.enabled))
     for server, state, tools in rows:
-        sid = server.id
-        # While idle, a group stops listing a member whose tools are checked per request.
-        unlisted = state == "idle" and (server.tool_policies or profile_key(server))
-        if mountable((server.mcp_http, server.auth_provider), default) and not unlisted:
-            servable.add(sid)
         # An empty list is an answer only from a server that finished starting.
         if tools or state in ("running", "idle"):
-            known[sid] = signature([server.slug, tools or []])
-        elif state != "failed":
-            unknown.add(sid)
-    prints = {sid: known.get(sid, "") for sid in view}
+            prints[server.id] = signature([server.slug, tools or []])
+        # Groups list what GroupHub.sync does: running members, and idle ones whose
+        # tools aren't checked per request.
+        if not mountable((server.mcp_http, server.auth_provider), default):
+            continue
+        if state == "running" or (state == "idle" and not server.tool_policies and not profile_key(server)):
+            listed[server.id] = prints[server.id]
+        elif state not in ("idle", "unhealthy", "failed"):
+            settling.add(server.id)
     generations = repo.setting_get(session, "group.generations", {})
     for name in registry.read(session):
-        members = servable.intersection(registry.resolve(session, name))
+        members = set(registry.resolve(session, name))
         prints[f"group:{name}:{generations.get(name, 'legacy')}"] = (
-            "" if members & unknown else signature(sorted(known[m] for m in members if m in known)))
+            "" if members & settling else signature(sorted(listed[m] for m in members & listed.keys())))
     return {key: {**target, "tools": prints[key]} for key, target in view.items()}
 
 

@@ -165,6 +165,27 @@ def test_group_fingerprint_drops_an_idle_member_the_group_stops_listing(follower
     assert group("idle", policies) not in ("", group("running", policies))
 
 
+def test_group_fingerprint_follows_member_state_with_cached_tools(follower):
+    client, server = follower
+    client.put("/api/groups/lab", json={"members": [server["id"]]}).raise_for_status()
+
+    def group(state, tools=({"name": "a"},)):
+        with Session(get_engine()) as session:
+            repo.get_server(session, server["id"]).enabled = True
+            repo.upsert_runtime(session, server["id"], state=state, tools=list(tools))
+            session.commit()
+            described = controllers.with_tools(session, controllers.registry_view(session))
+        return next(v["tools"] for k, v in described.items() if k.startswith("group:lab:"))
+
+    listed = group("running")
+    assert listed and group("idle") == listed
+    # The hub mounts neither, and a failed activation keeps its tool cache.
+    gone = group("failed")
+    assert gone and gone != listed and group("unhealthy") == gone == group("failed", ())
+    # Still settling, so the group's list isn't known.
+    assert group("starting") == group("stopped") == ""
+
+
 def test_group_fingerprint_covers_only_the_members_it_serves(follower):
     client, server = follower
     other = create_server(client, name="other", auth="none")
