@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -176,6 +177,11 @@ def tool_summary(tool) -> dict:
         "description": tool.description or "",
         "input_schema": tool.input_schema or {},
         "has_output_schema": tool.output_schema is not None,
+        # Changes with anything the listing says, including what isn't kept here (output
+        # schema, title, annotations), so a plugin can tell the tool changed.
+        "digest": hashlib.sha256(json.dumps(
+            tool.model_dump(mode="json", by_alias=True, exclude_none=True, exclude={"meta"}),
+            sort_keys=True).encode()).hexdigest(),
     }
     # A tool's task requirement rides along so a group listing it from this cache while
     # the server is idle states the same call contract (groups.hub._IdleTool).
