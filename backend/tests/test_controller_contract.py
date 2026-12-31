@@ -125,7 +125,7 @@ def ready_controller(monkeypatch):
                status="ready", routes=route, recipes=recipe, targets={}, generations={}, config={},
                hostname="mcp.example.test", bindings={}, expires=0)
     item = SimpleNamespace(digest="p1", pin={"digest": "p1"}, package=SimpleNamespace(requests=[]))
-    monkeypatch.setattr(controllers, "installed", lambda *_: (item, SimpleNamespace(interval=60, continuationVersion=None)))
+    monkeypatch.setattr(controllers, "installed", lambda *_: (item, SimpleNamespace(interval=60, continuationVersion=None, followUpVersion=None)))
     monkeypatch.setattr(controllers, "registry_view", lambda _: {})
     monkeypatch.setattr(controllers, "read", lambda *_: row.copy())
     monkeypatch.setattr(controllers, "store", lambda session, identity, new: row.update(new))

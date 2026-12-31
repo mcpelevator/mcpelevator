@@ -48,7 +48,7 @@ The existing JSON-RPC initializer offers `blueprint/1` and feature `exposure.con
 
 | Input | Meaning |
 | --- | --- |
-| `action` | `discover` lists candidates. `preview` inspects without mutation. `sync` advances approved desired state. |
+| `action` | `discover` lists candidates. `preview` inspects without mutation. `sync` advances approved desired state. `published` follows a ready result that asked for it. |
 | `hostname`, `config` | Validated, reserved public FQDN and plugin-defined form strings. Fields declare `key`, `label`, `kind` (text, lines or secret), optional `stage` and `hint`. |
 | `registry`, `targets` | Full level-triggered registry snapshot keyed by opaque target ID, and operator-selected modes. Compare snapshots to detect missed changes. |
 | `state`, `credentials` | Previous private checkpoint and this package's opened secret bindings. Treat input credentials and private state as sensitive. |
@@ -91,6 +91,19 @@ Some changes leave a public endpoint without the provider's own sign-in, for exa
 Return the affected paths in `exposure` on the `review` outcome that proposes the change. Each entry must be the canonical path of a selected target, such as `/s/<slug>/mcp`. The host serves those paths only behind its own scoped bearer or assertion check, so the origin stays authenticated whatever the provider does. The host rejects `exposure` on any other status, from an undeclared contribution, or for a path outside the selected targets.
 
 The dashboard lists the full public URLs and asks the administrator to confirm that the provider's sign-in no longer applies. The approval request must carry `"acknowledge": true`, or the host refuses it with 409. Workers need no new adapter, because `exposure` is an ordinary outcome field.
+
+## Follow-up after publishing, version 1
+
+Some providers have to reach the published endpoint before setup is complete, for example to read a server's tool list. Routes open only after a ready result is saved, so a `sync` pass can't do that. A controller that needs it declares `"followUpVersion": 1` on its contribution. Older hosts decline this declaration.
+
+Return `"followUp": true` on a `ready` outcome, from a sync or from a later drift check. The gateway saves the result, then calls the worker once more with action `published` while the routes are open. Use that call to ask the provider to refresh what it caches about the endpoint. Changes to the provider's configuration still belong in `sync`.
+
+- The gateway keeps only the returned `state`. Status, message, routes and everything else in the outcome are ignored, so a failed or slow follow-up can't close a route.
+- The deadline is 30 seconds or half the declared interval, whichever is shorter. A follow-up that runs out of time loses its state, so stop early and ask again on the next drift check.
+- Record failures in `state` and back off. A request to an idle server wakes it.
+- Each `registry` entry gains `tools`, a fingerprint of the target's last known tools. Compare it with the one you saved to see that the tools changed. It's empty while they aren't known, such as when a server is disabled or starting. A new fingerprint doesn't close routes or start a pass by itself. The next drift check carries it.
+
+Workers need no new adapter, because the action and `followUp` are ordinary fields.
 
 ## Menu entries
 

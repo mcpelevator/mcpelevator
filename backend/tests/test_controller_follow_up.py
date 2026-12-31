@@ -1,0 +1,120 @@
+"""An opted-in controller gets one call after its routes open, and it can't close them."""
+
+import asyncio
+
+import pytest
+from app.db import get_engine, repo
+from app.plugins import controllers
+from app.plugins.controller_contract import Outcome
+from pydantic import ValidationError
+from sqlmodel import Session
+from test_controller_contract import FORM
+from test_controller_exposure import CONTROL, setup
+
+IDENTITY = "org.example/inventory"
+
+
+def ready(server, state, follow_up=True):
+    return Outcome(status="ready", message="Published", state=state, followUp=follow_up,
+                   endpoints=[{"target": server["id"], "path": f"/s/{server['slug']}/mcp", "auth": "bearer"}])
+
+
+def row():
+    with Session(get_engine()) as session:
+        return controllers.read(session, IDENTITY)
+
+
+@pytest.fixture
+def follower(tmp_path, monkeypatch):
+    client, server = setup(tmp_path, monkeypatch, {**FORM, "followUpVersion": 1})
+    yield client, server
+    client.__exit__(None, None, None)
+
+
+def test_follow_up_runs_with_routes_open_and_only_saves_state(follower, monkeypatch):
+    client, server = follower
+    calls = []
+
+    async def worker(_, params, **options):
+        calls.append(params["action"])
+        if params["action"] != "published":
+            return ready(server, params["state"])
+        saved = row()
+        assert saved["status"] == "ready" and list(saved["routes"]) == [f"/s/{server['slug']}/mcp"]
+        assert options["deadline"] <= 30
+        return Outcome(status="blocked", message="Ignored", state={"synced": 1})
+
+    monkeypatch.setattr(controllers, "dispatch", worker)
+    panel = client.post(CONTROL + "/sync", json={}).raise_for_status().json()
+    assert calls[:2] == ["sync", "published"]
+    assert panel["status"] == "ready" and panel["message"] == "Published"
+    assert controllers.open_state(row()) == {"synced": 1}
+    # A drift check can ask again. An explicit preview never does.
+    calls.clear()
+    client.post(CONTROL + "/sync", json={}).raise_for_status()
+    client.post(CONTROL + "/preview", json={}).raise_for_status()
+    assert calls == ["preview", "published", "preview"]
+
+
+@pytest.mark.parametrize("failure", [ValueError("secret-detail"), asyncio.TimeoutError()])
+def test_failed_follow_up_leaves_the_published_result_alone(follower, monkeypatch, caplog, failure):
+    client, server = follower
+
+    async def worker(_, params, **__):
+        if params["action"] == "published":
+            raise failure
+        return ready(server, {"checkpoint": 1} if params["action"] == "sync" else params["state"])
+
+    monkeypatch.setattr(controllers, "dispatch", worker)
+    panel = client.post(CONTROL + "/sync", json={}).raise_for_status().json()
+    saved = row()
+    assert panel["status"] == "ready" and saved["routes"] and saved["attempts"] == 0
+    assert controllers.open_state(saved) == {"checkpoint": 1}
+    assert "secret-detail" not in caplog.text
+
+
+def test_undeclared_follow_up_fails_closed(tmp_path, monkeypatch):
+    client, server = setup(tmp_path, monkeypatch, FORM)
+    seen = []
+
+    async def worker(_, params, **__):
+        seen.append(params)
+        return ready(server, params["state"])
+
+    monkeypatch.setattr(controllers, "dispatch", worker)
+    with client:
+        panel = client.post(CONTROL + "/sync", json={}).raise_for_status().json()
+    assert panel["status"] == "retry" and not row()["routes"]
+    assert {p["action"] for p in seen} == {"sync"}
+    assert all("tools" not in target for p in seen for target in p["registry"].values())
+
+
+def test_follow_up_is_only_part_of_a_ready_result():
+    with pytest.raises(ValidationError):
+        Outcome(status="progress", message="Working", followUp=True)
+
+
+def test_tool_fingerprints_follow_the_last_known_tools(follower):
+    client, server = follower
+    client.put("/api/groups/lab", json={"members": [server["id"]]}).raise_for_status()
+
+    def prints(tools, state="running", enabled=True):
+        with Session(get_engine()) as session:
+            repo.upsert_runtime(session, server["id"], state=state, tools=tools)
+            repo.get_server(session, server["id"]).enabled = enabled
+            session.commit()
+            view = controllers.registry_view(session)
+            before = controllers.signature(view)
+            described = controllers.with_tools(session, view)
+            # The registry signature closes routes when it changes, so tools stay out of it.
+            assert controllers.signature(controllers.registry_view(session)) == before
+        return [described[k]["tools"] for k in sorted(described, key=lambda k: k.startswith("group:"))
+                if k == server["id"] or k.startswith("group:lab:")]
+
+    first = prints([{"name": "a"}])
+    assert all(first) and prints([{"name": "a"}], "idle") == first
+    changed = prints([{"name": "b"}])
+    assert all(changed) and not set(first) & set(changed)
+    # Unknown while a server starts, so nothing syncs a half-empty list.
+    assert prints([], "starting") == ["", ""]
+    assert prints([{"name": "a"}], enabled=False)[0] == ""

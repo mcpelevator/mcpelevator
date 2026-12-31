@@ -10,7 +10,7 @@ from uuid import uuid4
 from app import sealed
 from app.config import get_settings
 from app.db import get_engine, repo
-from app.db.models import Server
+from app.db.models import Server, ServerRuntime
 from app.plugins.recipes import pin_key
 from app.plugins.mount import ACTIVE, mounted_digest
 from app.groups import registry
@@ -24,6 +24,7 @@ from sqlmodel import Session, select
 HOSTS = "controller.hostnames"
 PREFIX = "controller.installation:"
 BOOT = uuid4().hex
+logger = logging.getLogger(__name__)
 
 
 def installed(session, identity):
@@ -70,6 +71,28 @@ def registry_view(session):
             "membership": signature(members),
         }
     return result
+
+
+def with_tools(session, view):
+    """Add a fingerprint of each target's last known tools, "" while they aren't known.
+
+    Kept out of ``registry_view``: its signature closes the routes when it changes."""
+    known, starting = {}, set()
+    rows = session.exec(select(Server.id, Server.slug, ServerRuntime.state, ServerRuntime.tools)
+                        .join(ServerRuntime, ServerRuntime.server_id == Server.id).where(Server.enabled))
+    for sid, slug, state, tools in rows:
+        if tools:
+            known[sid] = signature([slug, tools])
+        elif state == "starting":
+            starting.add(sid)
+    prints = {sid: known.get(sid, "") for sid in view}
+    generations = repo.setting_get(session, "group.generations", {})
+    for name in registry.read(session):
+        members = registry.resolve(session, name)
+        settled = [known[m] for m in members if m in known]
+        prints[f"group:{name}:{generations.get(name, 'legacy')}"] = (
+            signature(settled) if settled and not starting.intersection(members) else "")
+    return {key: {**target, "tools": prints[key]} for key, target in view.items()}
 
 
 def signature(value):
@@ -169,7 +192,7 @@ def visible_strings(value):
             yield from visible_strings(child)
 
 
-async def dispatch(item, params, *, before_write=None):
+async def dispatch(item, params, *, before_write=None, deadline=90):
     with capacity(item.id):
         return await invoke(
             item.package.worker,
@@ -177,10 +200,31 @@ async def dispatch(item, params, *, before_write=None):
             params,
             Outcome.model_validate,
             request_id="controller",
-            deadline=90,
+            deadline=deadline,
             feature="exposure.continuation@1" if "continuation" in params else "exposure.controller@1",
             before_write=before_write,
         )
+
+
+async def follow_up(identity, item, contribution, params, state, revision):
+    """Tell an opted-in worker that its routes are open. Only its private state is kept.
+
+    Runs after the result is committed, so whatever happens here can't close a route."""
+    try:
+        outcome = await dispatch(
+            item, {**params, "action": "published", "state": state, "approval": ""},
+            # The lease outlives the next drift check by seconds, so finish well before it.
+            deadline=min(30, contribution.interval / 2),
+        )
+    except Exception as exc:  # noqa: BLE001 - worker exceptions may contain credentials
+        logger.warning("Controller %s: follow-up after publishing failed (%s)", identity, type(exc).__name__)
+        return
+    with Session(get_engine()) as session:
+        row = read(session, identity)
+        current, _ = installed(session, identity)
+        if row.get("revision") == revision and current.digest == item.digest:
+            row["sealedState"] = sealed.seal(json.dumps(outcome.state))
+            store(session, identity, row)
 
 
 async def run(identity, *, action="sync", approval="", force=False, draft_config=None):
@@ -225,6 +269,7 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
                 routes={}, recipes={}, status="checking", registry=version, boot=BOOT
             )
             store(session, identity, row)
+        described = with_tools(session, view) if contribution.followUpVersion == 1 else view
     try:
         params = dict(
             action="preview" if probe else action,
@@ -235,7 +280,7 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
                 for k, v in row["targets"].items()
                 if k in view and row["generations"].get(k) == view[k]["generation"]
             },
-            registry=view,
+            registry=described,
             state=open_state(row),
             approval=approval,
             credentials=sealed.unseal_env(row["bindings"])
@@ -286,6 +331,8 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
         if outcome.continuation and (contribution.continuationVersion != 1
                                      or params["action"] != "sync" or outcome.status != "progress"):
             raise ValueError("Invalid continuation")
+        if outcome.followUp and contribution.followUpVersion != 1:
+            raise ValueError("Undeclared follow-up")
         if outcome.outputs and "credentials.bind" not in item.package.requests:
             raise ValueError("Missing credentials grant")
         routes = validated_routes(outcome, params["targets"], view)
@@ -374,6 +421,8 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
         store(session, identity, row)
         if draft_config is not None:
             return {"choices": {}, "status": row["status"], "message": row["message"]}
+    if action == "sync" and row["status"] == "ready" and outcome.followUp:
+        await follow_up(identity, item, contribution, params, outcome.state, revision)
 
 
 class ControllerRuntime:
@@ -392,7 +441,7 @@ class ControllerRuntime:
         except HTTPException:
             pass  # Disabled, missing, or awaiting upgrade review.
         except Exception:  # noqa: BLE001 - isolate each installed worker
-            logging.getLogger(__name__).warning("Controller scheduling failed")
+            logger.warning("Controller scheduling failed")
 
     async def poll(self):
         tasks = {}
