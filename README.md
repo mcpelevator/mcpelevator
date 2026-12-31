@@ -903,7 +903,7 @@ resolves a chosen server into a launch spec you review and install — no hand-t
   `MCPE_GLAMA_API_KEY`, and restart. Its data license requires a Glama credit on the page
   and a link from each listing to its Glama page, which the browse view shows.
 - **[mcp.tc](https://mcp.tc/docs/api)** — an independent directory with no API key.
-  Choose **Add server → Catalog → mcp.tc**. Search by name, title, slug, or vendor,
+  Open **Workloads → Catalog** and choose **mcp.tc**. Search by name, title, slug, or vendor,
   and open **Registry filters** to choose a version (`latest` or an exact version),
   an updated-since time, whether to show removed listings, and a page size (1–100).
   Updated-since queries also include removals. Removed listings are never installable.
