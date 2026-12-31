@@ -175,10 +175,10 @@ def to_detail(
         meta = _dict_or_empty(_dict_or_empty(entry.get("_meta")).get(meta_key))
         message = meta.get("statusMessage")
         if isinstance(message, str) and message.strip():
-            # The publisher's own reason, usually where the server moved or which
-            # version replaces it. A deprecated latest rarely has an active sibling.
+            # Registry metadata does not identify the status-message author.
+            # Publishers and registry administrators can both set it.
             notes.append(
-                f"{selected} is deprecated in the registry. The publisher says: {message.strip()}"
+                f"{selected} is deprecated in the registry. Registry status message: {message.strip()}"
             )
         else:
             notes.append(
