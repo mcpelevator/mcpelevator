@@ -12,8 +12,10 @@ from app.config import get_settings
 from app.db import get_engine, repo
 from app.db.models import Server, ServerRuntime
 from app.plugins.recipes import pin_key
+from app.registry import settings as runtime_settings
 from app.plugins.mount import ACTIVE, mounted_digest
 from app.groups import registry
+from app.groups.hub import mountable
 from app.plugins.blueprints import packages
 from app.plugins import controller_oauth
 from app.plugins.controller_contract import Controller, Outcome
@@ -77,21 +79,25 @@ def with_tools(session, view):
     """Add a fingerprint of each target's last known tools, "" while they aren't known.
 
     Kept out of ``registry_view``: its signature closes the routes when it changes."""
-    known, starting = {}, set()
-    rows = session.exec(select(Server.id, Server.slug, ServerRuntime.state, ServerRuntime.tools)
-                        .join(ServerRuntime, ServerRuntime.server_id == Server.id).where(Server.enabled))
-    for sid, slug, state, tools in rows:
-        if tools:
-            known[sid] = signature([slug, tools])
-        elif state == "starting":
-            starting.add(sid)
+    known, unknown, servable = {}, set(), set()
+    default = runtime_settings.default_auth_provider(session)
+    rows = session.exec(select(Server.id, Server.slug, Server.mcp_http, Server.auth_provider,
+                               ServerRuntime.state, ServerRuntime.tools)
+                        .outerjoin(ServerRuntime, ServerRuntime.server_id == Server.id).where(Server.enabled))
+    for sid, slug, mcp_http, auth, state, tools in rows:
+        if mountable((mcp_http, auth), default):
+            servable.add(sid)
+        # An empty list is an answer only from a server that finished starting.
+        if tools or state in ("running", "idle"):
+            known[sid] = signature([slug, tools or []])
+        elif state != "failed":
+            unknown.add(sid)
     prints = {sid: known.get(sid, "") for sid in view}
     generations = repo.setting_get(session, "group.generations", {})
     for name in registry.read(session):
-        members = registry.resolve(session, name)
-        settled = [known[m] for m in members if m in known]
+        members = servable.intersection(registry.resolve(session, name))
         prints[f"group:{name}:{generations.get(name, 'legacy')}"] = (
-            signature(settled) if settled and not starting.intersection(members) else "")
+            "" if members & unknown else signature(sorted(known[m] for m in members if m in known)))
     return {key: {**target, "tools": prints[key]} for key, target in view.items()}
 
 

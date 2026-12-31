@@ -6,6 +6,7 @@ import pytest
 from app.db import get_engine, repo
 from app.plugins import controllers
 from app.plugins.controller_contract import Outcome
+from conftest import create_server
 from pydantic import ValidationError
 from sqlmodel import Session
 from test_controller_contract import FORM
@@ -116,5 +117,33 @@ def test_tool_fingerprints_follow_the_last_known_tools(follower):
     changed = prints([{"name": "b"}])
     assert all(changed) and not set(first) & set(changed)
     # Unknown while a server starts, so nothing syncs a half-empty list.
-    assert prints([], "starting") == ["", ""]
-    assert prints([{"name": "a"}], enabled=False)[0] == ""
+    assert prints([], "starting") == ["", ""] == prints([], "stopped")
+    # A server that reports no tools is known to have none.
+    empty = prints([])
+    assert all(empty) and not set(empty) & set(first + changed)
+    # A disabled or failed member is simply absent from its group.
+    assert prints([{"name": "a"}], enabled=False)[0] == "" == prints([], "failed")[0]
+    assert prints([], "failed")[1]
+
+
+def test_group_fingerprint_covers_only_the_members_it_serves(follower):
+    client, server = follower
+    other = create_server(client, name="other", auth="none")
+    client.patch("/api/servers/" + server["id"], json={"auth_provider": "none"}).raise_for_status()
+    client.put("/api/groups/lab", json={"members": [server["id"], other["id"]]}).raise_for_status()
+    client.patch("/api/settings", json={"default_auth_provider": "none"}).raise_for_status()
+
+    def group():
+        with Session(get_engine()) as session:
+            for sid in (server["id"], other["id"]):
+                repo.get_server(session, sid).enabled = True
+                repo.upsert_runtime(session, sid, state="running", tools=[{"name": "a"}])
+            session.commit()
+            described = controllers.with_tools(session, controllers.registry_view(session))
+        return next(v["tools"] for k, v in described.items() if k.startswith("group:lab:"))
+
+    both = group()
+    client.patch("/api/servers/" + other["id"], json={"auth_provider": "bearer"}).raise_for_status()
+    assert group() not in ("", both)
+    client.patch("/api/servers/" + other["id"], json={"auth_provider": "none"}).raise_for_status()
+    assert group() == both
