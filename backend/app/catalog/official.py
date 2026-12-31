@@ -167,6 +167,24 @@ def to_detail(
             d["args"] = []
             d["env"] = {}
         notes.append(reason)
+    elif status == "deprecated":
+        # The latest flag and deprecation are independent. Surface the selected
+        # version's status in the install review, even for an older version picked
+        # from an active card or a remote-only server. Keep the choice installable.
+        selected = f"Version {version}" if version not in (None, "") else "This version"
+        meta = _dict_or_empty(_dict_or_empty(entry.get("_meta")).get(meta_key))
+        message = meta.get("statusMessage")
+        if isinstance(message, str) and message.strip():
+            # Registry metadata does not identify the status-message author.
+            # Publishers and registry administrators can both set it.
+            notes.append(
+                f"{selected} is deprecated in the registry. Registry status message: {message.strip()}"
+            )
+        else:
+            notes.append(
+                f"{selected} is deprecated in the registry. Review the version history "
+                "for an active alternative before choosing to install."
+            )
 
     return {
         "source": source,

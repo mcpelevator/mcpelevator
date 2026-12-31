@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from conftest import LOOPBACK
 
-from app.catalog import base, registry
+from app.catalog import base, official, registry
 from app.config import get_settings
 from app.main import app
 
@@ -234,6 +234,69 @@ def test_official_detail_resolves_drafts(monkeypatch):
         draft = body["drafts"][0]
         assert draft["runner"] == "npx"
         assert draft["args"] == ["-y", "@me/memory@1.0.0"]
+
+
+@pytest.mark.parametrize("remote_only", [False, True])
+@pytest.mark.parametrize("latest_deprecated", [False, True])
+def test_official_install_review_warns_for_exact_deprecated_version(monkeypatch, remote_only, latest_deprecated):
+    name = "io.example/status-fixture"
+    versions = {}
+    for version in ("1.10.0", "1.2.0", "2.0.0"):
+        deprecated = version == ("2.0.0" if latest_deprecated else "1.10.0")
+        entry = _reg(name, version=version, status="deprecated" if deprecated else "active")
+        entry["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"] = version == "2.0.0"
+        if remote_only:
+            entry["server"]["remotes"] = [{"type": "streamable-http", "url": f"https://example.invalid/{version}"}]
+        else:
+            entry["server"]["packages"] = [{"registryType": "npm", "identifier": "inert-fixture",
+                                             "version": version, "transport": {"type": "stdio"}}]
+        versions[version] = entry
+
+    calls = _stub(monkeypatch, {**{f"/versions/{v}": e for v, e in versions.items()},
+                                "/versions/latest": versions["2.0.0"],
+                                "/versions": {"servers": list(versions.values())}})
+    with TestClient(app) as c:
+        history = c.get("/api/catalog/server/versions", params={"id": name}, headers=LOOPBACK)
+        assert history.json()["versions"] == ["2.0.0", "1.10.0", "1.2.0"]
+        for requested in ("latest", "1.10.0", "1.2.0", "2.0.0"):
+            expected = "2.0.0" if requested == "latest" else requested
+            res = c.get("/api/catalog/server", params={"id": name, "version": requested}, headers=LOOPBACK)
+            assert res.status_code == 200, res.text
+            assert calls[-1][0].endswith(f"/versions/{requested}")
+            detail = res.json()
+            status = versions[expected]["_meta"]["io.modelcontextprotocol.registry/official"]["status"]
+            assert detail["server"]["version"] == expected
+            assert detail["server"]["status"] == status
+            if status == "deprecated":
+                assert any("deprecated" in note.lower() and expected in note for note in detail["notes"])
+            else:
+                assert not any("deprecated" in note.lower() for note in detail["notes"])
+            # Deprecated is advisory, unlike deleted. Do not fall back to an older
+            # version or discard a supported launch spec for the chosen version.
+            if remote_only:
+                assert detail["remotes"][0]["url"] == f"https://example.invalid/{expected}"
+            else:
+                assert detail["drafts"][0]["installable"]
+                assert detail["drafts"][0]["args"] == ["-y", f"inert-fixture@{expected}"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (" Superseded by 2.0.0. ", "Registry status message: Superseded by 2.0.0."),
+        ("Deprecated by registry moderation.", "Registry status message: Deprecated by registry moderation."),
+        (None, "Review the version history"),
+        ("  ", "Review the version history"),
+        ({"text": "malformed"}, "Review the version history"),
+    ],
+)
+def test_official_deprecated_note_carries_the_registry_reason(message, expected):
+    entry = _reg("io.example/moved", version="1.0.0", status="deprecated")
+    entry["_meta"]["io.modelcontextprotocol.registry/official"]["statusMessage"] = message
+    (note,) = official.to_detail(entry)["notes"]
+    assert note.startswith("Version 1.0.0 is deprecated in the registry. ")
+    assert expected in note
+    assert "The publisher says:" not in note
 
 
 _OCI_DETAIL = {
@@ -628,6 +691,24 @@ def _mcptc_entry(*, deleted=False):
         },
         "_meta": {"tc.mcp/listing": {"slug": "memory", "status": "deleted" if deleted else "active"}},
     }
+
+
+
+def test_mcptc_install_review_warns_for_deprecated_version(monkeypatch):
+    entry = _mcptc_entry()
+    entry["_meta"]["tc.mcp/listing"]["status"] = "deprecated"
+    _stub(monkeypatch, {"mcp.tc/v0.1/servers/tc.mcp%2Fmemory/versions/1.0.0": entry})
+    with TestClient(app) as client:
+        result = client.get("/api/catalog/server", headers=LOOPBACK,
+                            params={"source": "mcptc", "id": "tc.mcp/memory", "version": "1.0.0"})
+    assert result.status_code == 200, result.text
+    detail = result.json()
+    assert detail["server"]["status"] == "deprecated"
+    assert detail["server"]["version"] == "1.0.0"
+    assert any("deprecated" in note.lower() and "1.0.0" in note for note in detail["notes"])
+    assert detail["drafts"][0]["installable"]
+    assert detail["drafts"][0]["args"] == ["-y", "@me/memory@1.0.0"]
+    assert detail["remotes"][0]["url"] == "https://example.com/mcp"
 
 
 def test_mcptc_filters_versions_and_tombstones(monkeypatch):
