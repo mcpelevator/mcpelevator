@@ -87,6 +87,8 @@ class Controller(Model):
     exposureReviewVersion: Literal[1] | None = None
     # Lets a ready result ask for one more call once its routes are open.
     followUpVersion: Literal[1] | None = None
+    # Lets the worker delete what it created before the host forgets the setup.
+    teardownVersion: Literal[1] | None = None
     interval: int = Field(default=60, ge=15, le=3600)
 
     @model_validator(mode="after")

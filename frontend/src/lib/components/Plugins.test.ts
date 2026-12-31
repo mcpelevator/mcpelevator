@@ -232,3 +232,38 @@ it('reveals a bookmarked managed package when the inventory loads', async () => 
 		else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
 	}
 });
+
+it('uninstalls a mounted package once its saved setup is gone', async () => {
+	const row = { namespace: 'org.example', name: 'tunnel', digest: 'abcd', grants: [], enabled: false, controller: true, saved: true };
+	let rows = [row];
+	const writes: string[] = [];
+	vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+		if (path.endsWith('/recovery')) return Response.json({ recovery_mode: false, packages: [] });
+		if (init?.method === 'DELETE') {
+			writes.push(path);
+			if (path.endsWith('/controller')) row.saved = false;
+			else rows = [];
+			return new Response(null, { status: 204 });
+		}
+		return Response.json(path.endsWith('/settings/plugins') ? rows : []);
+	});
+	const root = document.createElement('div');
+	const component = mount(Plugins, { target: root });
+	const button = (label: string) => Array.from(root.querySelectorAll('button')).find(b => b.textContent?.trim() === label);
+	const press = async (label: string) => {
+		await vi.waitFor(() => expect(button(label)?.disabled).toBe(false));
+		button(label)!.click();
+	};
+	try {
+		await vi.waitFor(() => expect(button('Uninstall')?.disabled).toBe(true));
+		await press('Erase saved setup');
+		await press('Confirm erase');
+		await press('Uninstall');
+		await press('Confirm uninstall');
+		await vi.waitFor(() => expect(root.textContent).toContain('No plugin packages mounted'));
+		expect(writes).toEqual(['/api/settings/plugins/org.example/tunnel/controller', '/api/settings/plugins/org.example/tunnel/mounted?digest=abcd']);
+	} finally {
+		await unmount(component);
+		vi.unstubAllGlobals();
+	}
+});

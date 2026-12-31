@@ -48,7 +48,7 @@ The existing JSON-RPC initializer offers `blueprint/1` and feature `exposure.con
 
 | Input | Meaning |
 | --- | --- |
-| `action` | `discover` lists candidates. `preview` inspects without mutation. `sync` advances approved desired state. `published` follows a ready result that asked for it. |
+| `action` | `discover` lists candidates. `preview` inspects without mutation. `sync` advances approved desired state. `published` follows a ready result that asked for it. `teardown` removes what the controller created, for plugins that declare it. |
 | `hostname`, `config` | Validated, reserved public FQDN and plugin-defined form strings. Fields declare `key`, `label`, `kind` (text, lines or secret), optional `stage` and `hint`. |
 | `registry`, `targets` | Full level-triggered registry snapshot keyed by opaque target ID, and operator-selected modes. Compare snapshots to detect missed changes. |
 | `state`, `credentials` | Previous private checkpoint and this package's opened secret bindings. Treat input credentials and private state as sensitive. |
@@ -73,7 +73,15 @@ The normal admin API under `/api/settings/plugins/<namespace>/<name>/controller`
 
 Disabling, replacement bytes, recovery mode, removal and expired verification close managed routes. Startup invalidates previous leases before serving. A reserved hostname persists after uninstall so stale ingress cannot reach the management UI. Normal local routes continue to use the existing host settings. Reinstall the approved artifact and reverify to resume. External cleanup belongs to the controller's documented ownership rules.
 
-After disabling a controller, an administrator may DELETE its `controller` resource to erase saved credentials, pending outputs, configuration and ownership checkpoints. The host retains a deny-only hostname reservation. Erasing ownership discards the ability to automatically recognize previously created objects. Future reconciliation requires adoption review.
+An administrator may DELETE its `controller` resource to erase saved credentials, pending outputs, configuration and ownership checkpoints. The host retains a deny-only hostname reservation. Erasing ownership discards the ability to automatically recognize previously created objects. Future reconciliation requires adoption review.
+
+## Teardown on disconnect
+
+A controller that can remove what it created declares `"teardownVersion": 1` on its contribution. The dashboard's **Disconnect** then POSTs `teardown`. The gateway closes the controller's routes, saves the disconnect, and calls the worker with action `teardown` until it returns `ready`. Every scheduled pass and manual sync becomes a `teardown` call in the meantime, so nothing gets published again halfway. POST `resume` (**Keep connected**) goes back to publishing.
+
+Return `review` first, with one fingerprint over the exact list and that list in `preview`. After approval, delete one resource per pass and return `progress`. Keep the approved fingerprints in `state`, because later passes arrive without an approval, and ask again if something on the list changed since. Delete only what your own checkpoint says you created. Name what stays. Return `ready` without endpoints when nothing is left. The gateway then erases the saved credentials, configuration and checkpoint, and keeps the deny-only hostname reservation.
+
+A saved setup blocks uninstalling, so the ownership records can't be lost by accident. An administrator who can't reach the provider can DELETE the `controller` resource instead, which cleans up nothing outside the gateway. Controllers without the declaration only offer that.
 
 ## Single-use continuations for external writes
 
@@ -181,7 +189,7 @@ The dashboard keeps setup short without extra declarations:
 
 - Pasting a credential connects and loads choices. Discovery runs again whenever a parent changes, so there is no separate discovery button.
 - A field with exactly one discovered choice is selected for the administrator, and its own children load next. An account with one zone and one tunnel needs no selections at all.
-- With `hostnameOptionsFrom`, choosing that field suggests `mcp.` followed by the choice's label as the hostname, unless a hostname was already typed or saved.
+- With `hostnameOptionsFrom`, choosing that field suggests `mcp.` followed by the choice's label as the hostname, or `mcp-gw.` when the gateway itself uses the first one. A hostname already typed or saved is kept. The host refuses to reserve the gateway's own address, because every undeclared route on a reserved hostname closes.
 - A field's optional `default` (up to 2,000 characters) fills the form on first setup. It's never applied over a saved value.
 - A field with `"advanced": true` is folded under **More options** in its section, so the fields most people need come first.
 

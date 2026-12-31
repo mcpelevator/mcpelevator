@@ -3,10 +3,11 @@
 	import PluginController from './PluginController.svelte';
 	import PluginSources from './PluginSources.svelte';
 	import ManagedPlugin from './ManagedPlugin.svelte';
+	import PluginSavedSetup from './PluginSavedSetup.svelte';
 	import { onMount } from 'svelte';
 	import { submit } from '#lib/publication.js';
 	import { errorMessage } from '#lib/api.js';
-	import { disablePackage, inventory, pluginPost, recoveryReport, setApproval, type UpdateCheck, type PluginReview, type RecoveryReport } from '#lib/plugins.js';
+	import { disablePackage, inventory, pluginPost, recoveryReport, setApproval, uninstallMounted, type UpdateCheck, type PluginReview, type RecoveryReport } from '#lib/plugins.js';
 
 	let rows = $state<PluginReview[]>([]);
 	let report = $state<RecoveryReport>();
@@ -15,6 +16,7 @@
 	let checking = $state(false);
 	let checked = $state<UpdateCheck>();
 	let updateMessage = $state('');
+	let removing = $state('');
 
 	let installed = $derived(new Set([
 		...rows.map(row => row.namespace + '/' + row.name),
@@ -122,7 +124,17 @@
 			<p>Requested grants · {row.grants.join(', ')}</p>
 			<button class="rounded-lg border border-[var(--color-line)] px-3 py-1.5"
 				disabled={busy} onclick={() => update(() => setApproval(row))}>{row.enabled ? 'Disable' : report?.recovery_mode ? 'Approve for next normal boot' : 'Approve and enable'}</button>
-			{#if row.controller && row.enabled && !report?.recovery_mode}<PluginController id={row.namespace+'/'+row.name} />{/if}
+			{#if removing === row.digest}
+				<p>Uninstall {row.namespace}/{row.name}? This deletes its file from the plugin folder.</p>
+				<button class="rounded-lg border border-[var(--color-line)] px-3 py-1.5" disabled={busy}
+					onclick={() => update(() => uninstallMounted(row))}>Confirm uninstall</button>
+				<button class="rounded-lg border border-[var(--color-line)] px-3 py-1.5" onclick={() => removing = ''}>Cancel</button>
+			{:else}
+				<button class="rounded-lg border border-[var(--color-line)] px-3 py-1.5 disabled:opacity-50"
+					disabled={busy || row.saved} onclick={() => removing = row.digest}>Uninstall</button>
+			{/if}
+			{#if row.saved}<PluginSavedSetup {row} {busy} {update} />{/if}
+			{#if row.controller && row.enabled && !report?.recovery_mode}<PluginController id={row.namespace+'/'+row.name} changed={load} />{/if}
 		</div>
 	{:else}
 		{#if !error && !report?.managed?.length}
@@ -131,7 +143,7 @@
 	{/each}
 	{#if report}
 		{#each report.managed ?? [] as item (item.id)}
-			<ManagedPlugin {item} {report} {rows} {busy} {update} checkedUpdates={checked?.packages[item.id]}>
+			<ManagedPlugin {item} {report} {rows} {busy} {update} changed={load} checkedUpdates={checked?.packages[item.id]}>
 				{@render recoveryInfo(item.id)}
 			</ManagedPlugin>
 		{/each}

@@ -2,10 +2,11 @@
 	import type { Snippet } from 'svelte';
 	import { revealFragment } from '#lib/revealFragment.js';
 	import PluginController from './PluginController.svelte';
+	import PluginSavedSetup from './PluginSavedSetup.svelte';
 	import { request } from '#lib/api.js';
 	import { disablePackage, pluginPath, pluginPost, type Managed, type PluginReview, type RecoveryReport, type UpdateOption, type UpdateCheck } from '#lib/plugins.js';
 
-	let { item, report, rows, busy, update, checkedUpdates, children }: { children?: Snippet; item: Managed; report: RecoveryReport; rows: PluginReview[];
+	let { item, report, rows, busy, update, changed, checkedUpdates, children }: { children?: Snippet; changed?: () => void; item: Managed; report: RecoveryReport; rows: PluginReview[];
 		checkedUpdates?: UpdateCheck['packages'][string]; busy: boolean; update: (action: () => Promise<void>) => Promise<void> } = $props();
 	let active = $derived(item.selected ? item.releases[item.selected] : undefined);
 	let current = $derived(rows.find(r => r.namespace + '/' + r.name === item.id));
@@ -53,7 +54,7 @@
 			</div>
 		{/if}
 		{#if current?.enabled}<button class={button} disabled={busy} onclick={() => update(() => disablePackage(item.id))}>Disable</button>{/if}
-		{#if current?.controller && current.enabled && !report.recovery_mode}<PluginController id={item.id} />{/if}
+		{#if current?.controller && current.enabled && !report.recovery_mode}<PluginController id={item.id} {changed} />{/if}
 	{/if}
 	{#each approvals as release (release.digest)}
 		<details class="space-y-1" open={release.digest === item.staged || !!report.withdrawals?.[release.digest]}>
@@ -91,10 +92,11 @@
 	{/each}
 	{#if item.dependents.length}<p>Dependent packages · {item.dependents.join(', ')}</p>{/if}
 	{#if removing}
-		<p>Remove all locally retained releases of {item.id}?</p>
-		<button class={button} disabled={busy} onclick={() => update(() => request(pluginPath + '/' + item.id + '/managed?revision=' + item.revision, {method:'DELETE'}))}>Confirm removal</button>
+		<p>Uninstall {item.id}? This removes every release kept on this gateway.</p>
+		<button class={button} disabled={busy} onclick={() => update(() => request(pluginPath + '/' + item.id + '/managed?revision=' + item.revision, {method:'DELETE'}))}>Confirm uninstall</button>
 		<button class={button} onclick={() => removing = false}>Cancel</button>
 	{:else}
-		<button class={button} disabled={busy || !!bindings.length || !!item.dependents.length} onclick={() => removing = true}>Remove package</button>
+		<button class={button} disabled={busy || !!bindings.length || !!item.dependents.length || current?.saved} onclick={() => removing = true}>Uninstall</button>
 	{/if}
+	{#if current?.saved}<PluginSavedSetup row={current} {busy} {update} />{/if}
 </article>
