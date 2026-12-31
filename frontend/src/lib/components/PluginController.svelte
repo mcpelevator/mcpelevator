@@ -5,14 +5,15 @@
 	import { CONTROLLER_STATUS, noteStatus } from '#lib/pluginMenus.svelte.js';
 	import { request, errorMessage } from '#lib/api.js';
 
-	let { id }: { id: string } = $props();
+	// `changed` runs when the saved setup appears or goes, so the package's own buttons can follow.
+	let { id, changed }: { id: string; changed?: () => void } = $props();
 	type Field = { key: string; kind: 'text' | 'lines' | 'secret'; stage: string; label: string; hint: string; dependsOn?: string; default?: string; advanced?: boolean };
 	type Panel = {
-		form: { title: string; fields: Field[]; hostnameOptionsFrom?: string; modes: Record<string, string>; oauth?: {label: string; scopes: string[]; optionalScopes: string[]; client?: {id: string; redirect: string} | null} };
+		form: { title: string; teardownVersion?: 1 | null; fields: Field[]; hostnameOptionsFrom?: string; modes: Record<string, string>; oauth?: {label: string; scopes: string[]; optionalScopes: string[]; client?: {id: string; redirect: string} | null} };
 		oauthConnected?: boolean;
 		registry: Record<string, { name: string; path: string }>;
-		hostname?: string; config?: Record<string,string>; targets?: Record<string,string>;
-		status?: string; message?: string; review?: string; exposure?: string[]; revision?: string;
+		hostname?: string; gatewayHost?: string; config?: Record<string,string>; targets?: Record<string,string>;
+		teardown?: boolean; status?: string; message?: string; review?: string; exposure?: string[]; revision?: string;
 		verified?: number; preview?: string[]; next?: number; attempts?: number; outputs?: string[]; bound?: string[];
 		choices?: Record<string, Record<string,string>>; recipes?: Record<string,unknown>;
 	};
@@ -42,6 +43,7 @@
 	let optionalScopes = $state<string[]>([]);
 	let copied = $state('');
 	let confirming = $state(false);
+	let leaving = $state(false);
 	let understood = $state(false);
 	let dialogEl = $state<HTMLDialogElement>();
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -90,7 +92,8 @@
 			return;
 		}
 		if (ticket !== latest) return;
-		if (!panel || reset) {
+		// A finished disconnect erases the setup, so the form starts over too.
+		if (!panel || reset || (panel.revision && !current.revision)) {
 			hostname = current.hostname ?? '';
 			stage = current.hostname ? 'status' : 'setup';
 			options = {};
@@ -127,7 +130,11 @@
 				parent ||= form.hostnameOptionsFrom === field.key || form.fields.some(f => f.dependsOn === field.key);
 			}
 			const zone = form.hostnameOptionsFrom && options[form.hostnameOptionsFrom]?.[config[form.hostnameOptionsFrom]];
-			if (!panel.hostname && !hostname && zone && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(zone)) hostname = 'mcp.' + zone.toLowerCase();
+			if (!panel.hostname && !hostname && zone && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(zone)) {
+				// The gateway refuses its own address, because reserving it would close the dashboard there.
+				const taken = [panel.gatewayHost, location.hostname].includes('mcp.' + zone.toLowerCase());
+				hostname = (taken ? 'mcp-gw.' : 'mcp.') + zone.toLowerCase();
+			}
 			if (!parent) return;
 		}
 	}
@@ -167,6 +174,9 @@
 				// Nothing more to do.
 			} else if (action === 'reload') {
 				await refresh(true);
+			} else if (action === 'forget') {
+				await request<void>(base, {method:'DELETE'});
+				await refresh(true);
 			} else if (action === 'options' && revision) {
 				await discover();
 			} else if (['save','connect','connect-builtin','credential','options'].includes(action) && panel) {
@@ -196,6 +206,10 @@
 				panel = await request<Panel>(base+'/'+action, {method:'POST', headers:{'Content-Type':'application/json'},
 					body:JSON.stringify(action !== 'approve' ? {} : panel?.exposure?.length
 						? {approval:acknowledged, acknowledge:understood} : {approval:panel?.review})});
+				// Both of these save the setup under a new revision.
+				if (action === 'teardown' || action === 'resume') revision = panel.revision ?? '';
+				// Disconnecting can finish in this one call.
+				if (!panel.revision) await refresh(true);
 			}
 		} catch (e) {
 			error = errorMessage(e);
@@ -227,6 +241,13 @@
 		});
 	});
 	$effect(() => { if (panel) noteStatus(id, panel.status); });
+	const saved = $derived(panel && !!panel.revision);
+	let known: boolean | undefined;
+	$effect(() => {
+		const now = saved;
+		if (known !== undefined && now !== known) untrack(() => { leaving = false; changed?.(); });
+		known = now;
+	});
 	onDestroy(() => { latest++; clearInterval(timer); });
 </script>
 
@@ -434,6 +455,35 @@
 		{/if}
 		</div>
 
+		{#if panel.teardown || (leaving && panel.revision)}
+			{@const clean = panel.form.teardownVersion && panel.hostname}
+			<div class="tone-box space-y-3 border-t border-[var(--color-line)] px-4 py-3 text-sm" style="--tone: var(--color-state-unhealthy)">
+				{#if panel.teardown}
+					<p>Disconnecting. The public addresses are closed, and what this plugin created gets removed once you approve the list.</p>
+				{:else if clean}
+					<p>The public addresses close right away. You'll get the list of everything this plugin created and approve it before anything is deleted. The saved sign-in is erased at the end.</p>
+				{:else if panel.hostname}
+					<p>The public addresses close right away and the saved sign-in is erased. This plugin can't remove what it published, so delete that at the provider yourself.</p>
+				{:else}
+					<p>This erases the saved sign-in. Nothing has been published yet.</p>
+				{/if}
+				<div class="flex flex-wrap gap-2">
+					{#if panel.teardown}
+						<button class="btn-quiet" disabled={busy} onclick={() => operate('resume')}>Keep connected</button>
+					{:else}
+						<button class="btn-primary" disabled={busy} onclick={() => operate(clean ? 'teardown' : 'forget')}>Disconnect</button>
+						<button class="btn-quiet" onclick={() => leaving = false}>Cancel</button>
+					{/if}
+				</div>
+				{#if clean}
+					<details {@attach unfold(() => false)}>
+						<summary class="cursor-pointer text-xs text-[var(--color-ink-muted)]">Can't reach the provider?</summary>
+						<p class="mt-2 text-xs text-[var(--color-ink-muted)]">You can erase the saved setup here and leave everything at the provider. You'd have to delete it there by hand, because the plugin forgets what it created.</p>
+						<button class="btn-quiet mt-2" disabled={busy} onclick={() => operate('forget')}>Disconnect without cleanup</button>
+					</details>
+				{/if}
+			</div>
+		{/if}
 		{#if stage === 'status' || !progressive || canDiscover || panel.hostname}
 		<footer class="flex flex-wrap items-center gap-2 border-t border-[var(--color-line)] bg-[var(--color-surface-2)] px-4 py-3">
 			{#if stage === 'setup'}
@@ -442,6 +492,9 @@
 			{:else}
 				<button class="btn-quiet" onclick={() => go('setup')}>Edit setup</button>
 				<button class="btn-ghost ml-auto" disabled={busy || !panel.hostname} onclick={() => operate('sync')}>Resynchronize</button>
+			{/if}
+			{#if panel.revision && !panel.teardown && !leaving}
+				<button class="btn-ghost" class:ml-auto={stage === 'setup'} disabled={busy} onclick={() => leaving = true}>Disconnect</button>
 			{/if}
 		</footer>
 		{/if}

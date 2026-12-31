@@ -26,7 +26,9 @@ router.include_router(registry_routes.router)
 
 @router.get("", dependencies=[Depends(require_admin)])
 def inventory(session: Annotated[Session, Depends(get_session)]):
-    return [bundle.review(session) for bundle in installed(session)]
+    reviews = [bundle.review(session) for bundle in installed(session)]
+    return [{**row, "saved": True} if row.get("controller") and controllers.read(session, f"{row['namespace']}/{row['name']}")
+            else row for row in reviews]
 
 
 @router.get("/menus", dependencies=[Depends(require_admin)])
@@ -114,6 +116,32 @@ async def disable(
         await run_in_threadpool(commit_disable)
 
 
+def server_bindings(session, principal, identity):
+    report = recovery(session, principal)
+    return next((row["servers"] for row in report["packages"] if row["id"] == identity), [])
+
+
+@router.delete("/{namespace}/{name}/mounted", status_code=204)
+async def uninstall_mounted(
+    request: Request,
+    namespace: str,
+    name: str,
+    digest: str,
+    session: Annotated[Session, Depends(get_session)],
+    principal: Annotated[Principal, Depends(require_admin)],
+):
+    identity = f"{namespace}/{name}"
+
+    def commit_removal():
+        with service.config_write_lock():
+            session.expire_all()
+            managed.uninstall_mounted(session, principal, identity, digest,
+                                      server_bindings(session, principal, identity))
+
+    async with request.app.state.controllers.lock(identity):
+        await run_in_threadpool(commit_removal)
+
+
 @router.delete("/{namespace}/{name}/managed", status_code=204)
 async def remove(
     request: Request,
@@ -127,11 +155,7 @@ async def remove(
         with service.config_write_lock():
             session.expire_all()
             identity = f"{namespace}/{name}"
-            report = recovery(session, principal)
-            bindings = next(
-                (row["servers"] for row in report["packages"] if row["id"] == identity), []
-            )
-            managed.remove(session, principal, identity, revision, bindings)
+            managed.remove(session, principal, identity, revision, server_bindings(session, principal, identity))
 
     async with request.app.state.controllers.lock(f"{namespace}/{name}"):
         await run_in_threadpool(commit_removal)

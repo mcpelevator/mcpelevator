@@ -19,6 +19,7 @@ from fastapi import HTTPException
 
 MANAGED = "plugins.managed"
 WITHDRAWN = "plugins.withdrawals"
+CONTROLLER_PREFIX = "controller.installation:"
 
 
 def state(session):
@@ -178,6 +179,36 @@ def dependents(session, identity, peers=None):
     )
 
 
+def check_removable(session, identity, servers):
+    if servers or dependents(session, identity):
+        raise HTTPException(
+            409,
+            "Resolve the Server bindings and disable dependent packages before removal",
+        )
+    if repo.setting_get(session, CONTROLLER_PREFIX + identity):
+        raise HTTPException(409, "Disconnect this plugin, or erase its saved setup, before removing it")
+
+
+def uninstall_mounted(session, principal, identity, digest, servers):
+    """Delete a package file from the plugin folder, if the gateway may write there."""
+    rows = (p.review(session) for p in installed(session))
+    if not any(f"{r['namespace']}/{r['name']}" == identity and r["digest"] == digest for r in rows):
+        raise HTTPException(404, "Package not found, or it changed. Review the current inventory.")
+    if identity in state(session):
+        raise HTTPException(409, "This package is managed by the gateway")
+    check_removable(session, identity, servers)
+    # The role can change while this waits for the locks, and deleting a file can't be rolled back.
+    if not admin_now(session, principal):
+        raise HTTPException(403, "Admin role required")
+    try:
+        (mount() / (identity + ".json")).unlink()
+    except OSError:
+        raise HTTPException(
+            409, "The gateway can't delete this file. Remove it from the plugin folder on the host."
+        ) from None
+    disable(session, principal, identity)
+
+
 def remove(session, principal, identity, revision, servers):
     managed = state(session)
     item = managed.get(identity)
@@ -185,11 +216,7 @@ def remove(session, principal, identity, revision, servers):
         return
     if revision != item["revision"]:
         raise HTTPException(409, "Selection changed. Review the current inventory.")
-    if servers or dependents(session, identity):
-        raise HTTPException(
-            409,
-            "Resolve the Server bindings and disable dependent packages before removal",
-        )
+    check_removable(session, identity, servers)
     active = repo.setting_get(session, ACTIVE, {})
     active.pop(identity, None)
     del managed[identity]

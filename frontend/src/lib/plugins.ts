@@ -10,6 +10,8 @@ export function pluginPost<T>(path: string, body: unknown) {
 
 export interface PluginReview {
 	controller?: boolean;
+	/** The controller has a saved setup, so disconnect it before uninstalling. */
+	saved?: boolean;
 	namespace: string;
 	name: string;
 	version: string;
@@ -65,8 +67,14 @@ export const recoveryReport = () => request<RecoveryReport>(`${plugins}/recovery
 export const disablePackage = (id: string) =>
 	request<void>(`${plugins}/${id.split('/').map(encodeURIComponent).join('/')}/approval`, { method: 'DELETE' });
 
+const packagePath = (row: PluginReview) => `${plugins}/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}`;
+/** Erase a controller's saved setup. What it published stays at the provider. */
+export const forgetSetup = (row: PluginReview) => request<void>(packagePath(row) + '/controller', { method: 'DELETE' });
+export const uninstallMounted = (row: PluginReview) =>
+	request<void>(`${packagePath(row)}/mounted?digest=${row.digest}`, { method: 'DELETE' });
+
 export function setApproval(row: PluginReview) {
-	const path = `${plugins}/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.name)}/approval`;
+	const path = packagePath(row) + '/approval';
 	return request<void>(path, row.enabled ? { method: 'DELETE' } : {
 		method: 'PUT',
 		headers: { 'content-type': 'application/json' },

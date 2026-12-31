@@ -13,7 +13,8 @@ from app.lifecycle.store import record_change
 from app.plugins import controller_oauth
 from app.plugins import controllers as engine
 from app.plugins.controller_contract import ClientId, Host, Key, Model, Short
-from app.plugins.recipes import pin_key
+from app.registry.settings import public_base_url
+from app.util import host_only
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -60,6 +61,7 @@ def inspect(session, identity):
         "form": definition.model_dump(),
         "registry": engine.registry_view(session),
         **engine.public_status(row),
+        "gatewayHost": host_only(public_base_url(session)),
     }
 
 
@@ -91,6 +93,15 @@ async def configure(
                     409,
                     "Hostname is already reserved or differs from the installed binding",
                 )
+            # Reserving a hostname closes everything else on it, and it can't change afterwards.
+            if setup.hostname and not row.get("hostname") and setup.hostname in {
+                host_only(public_base_url(session)), host_only(request.headers.get("host"))
+            }:
+                raise HTTPException(
+                    409,
+                    "This gateway's own address can't be the public hostname, because everything else on it "
+                    "would close, including the dashboard. Choose another hostname.",
+                )
             fields = {f.key for f in form.fields if f.kind != "secret"}
             secrets = {f.key for f in form.fields if f.kind == "secret"}
             registry = engine.registry_view(session)
@@ -111,6 +122,11 @@ async def configure(
                 "bindings": bindings, "digest": item.digest,
             }
             changed = any(row.get(key) != value for key, value in intent.items())
+            if form.teardownVersion != 1:
+                row.pop("teardown", None)
+            # The cleanup still needs the saved fields. New credentials and package versions are fine.
+            if row.get("teardown") and row["config"] != setup.config:
+                raise HTTPException(409, "This integration is being disconnected. Keep it connected to edit it.")
             if not form.oauth or setup.credentials.get(form.oauth.binding):
                 changed = changed or bool(row.get("oauthGrant"))
                 row.pop("oauthGrant", None)
@@ -175,14 +191,16 @@ async def operate(
     namespace: str, name: str, action: str, cmd: Command, request: Request, admin: Admin
 ):
     identity = f"{namespace}/{name}"
-    if action not in ("sync", "preview", "discover", "approve"):
+    if action not in ("sync", "preview", "discover", "approve", "teardown", "resume"):
         raise HTTPException(404, "Unknown operation")
     async with request.app.state.controllers.lock(identity):
         with Session(get_engine()) as session:
-            engine.installed(session, identity)
+            _, form = engine.installed(session, identity)
             row = engine.read(session, identity)
             if not row:
                 raise HTTPException(409, "Save setup first")
+            if action == "teardown" and row.get("hostname") and form.teardownVersion != 1:
+                raise HTTPException(409, "This plugin can't remove what it published. Disconnect without cleanup instead.")
             if action == "approve" and (
                 not cmd.approval or cmd.approval != row.get("review")
             ):
@@ -193,9 +211,20 @@ async def operate(
                 )
             if not admin_now(session, admin):
                 raise HTTPException(403, "Admin role required")
+            if action == "teardown" and not row.get("hostname"):
+                # Only a sign-in was saved. Nothing has been published yet.
+                engine.store(session, identity, {})
+                return inspect(session, identity)
+            if action in ("teardown", "resume") and bool(row.get("teardown")) != (action == "teardown"):
+                row.pop("pendingDispatch", None)
+                row.update(teardown=action == "teardown", routes={}, recipes={}, review="", exposure=[], preview=[],
+                           revision=uuid4().hex, status="pending", next=0, attempts=0,
+                           message="Disconnecting" if action == "teardown" else "Publishing again")
+                record_change(session, "config_saved")
+                engine.store(session, identity, row)
         await engine.run(
             identity,
-            action="sync" if action == "approve" else action,
+            action="sync" if action in ("approve", "resume") else action,
             approval=cmd.approval if action == "approve" else "",
             force=True,
         )
@@ -225,14 +254,10 @@ async def take_output(
 async def forget_configuration(
     namespace: str, name: str, request: Request, admin: Admin
 ):
-    """Erase local bindings and checkpoints after disable. Keep old ingress closed."""
+    """Erase local bindings and checkpoints without external cleanup. Keep old ingress closed."""
     identity = f"{namespace}/{name}"
     async with request.app.state.controllers.lock(identity):
         with Session(get_engine()) as session:
-            if repo.setting_get(session, pin_key(namespace, name)):
-                raise HTTPException(
-                    409, "Disable the package before erasing its configuration"
-                )
             if not admin_now(session, admin):
                 raise HTTPException(403, "Admin role required")
             engine.store(session, identity, {})

@@ -554,7 +554,13 @@ def test_registry_managed_controller_uses_the_selected_release(isolated, github,
         path.write_bytes(original)
         client.delete(f"{API}/{release.id}/approval").raise_for_status()
         assert client.get(control).status_code == 409
-        client.delete(f"{API}/{release.id}/managed", params={"revision": state(client)["revision"]}).raise_for_status()
+        # Its saved setup records what it published, so that has to go first.
+        def uninstall():
+            return client.delete(f"{API}/{release.id}/managed", params={"revision": state(client)["revision"]})
+
+        assert uninstall().status_code == 409
+        client.delete(control).raise_for_status()
+        uninstall().raise_for_status()
         assert client.get("/api/settings", headers={"host": "inventory.example"}).status_code == 404
 
 

@@ -234,12 +234,12 @@ it('loads choices on open for forms without dependent fields', async () => {
 	} finally { await unmount(instance); }
 });
 
-it('prefills declared defaults and suggests a hostname under the only zone', async () => {
+it.each([['', 'mcp.example.com'], ['mcp.example.com', 'mcp-gw.example.com']])('prefills declared defaults and suggests a hostname the gateway (%s) does not use', async (gatewayHost, suggested) => {
 	const panel = {
 		form: {title:'Cloudflare', modes:{bearer:'Native bearer'}, hostnameOptionsFrom:'zone', fields:[
 			{key:'zone', kind:'text', label:'DNS zone', stage:'connection'},
 			{key:'redirects', kind:'lines', label:'Redirect URIs', stage:'policy', default:'https://claude.ai/api/mcp/auth_callback'}]},
-		registry:{}, revision:'r1', config:{}
+		registry:{}, revision:'r1', config:{}, gatewayHost
 	};
 	api.request.mockReset().mockImplementation(async (url: string) => url.endsWith('/discovery/options')
 		? {choices:{zone:{z1:'Example.com'}}, message:'Ready'} : panel);
@@ -247,7 +247,7 @@ it('prefills declared defaults and suggests a hostname under the only zone', asy
 	const instance = mount(PluginController, {target, props:{id:'org.example/cloudflare'}});
 	try {
 		click(target, 'Manage integration');
-		await vi.waitFor(() => expect(target.querySelector<HTMLInputElement>('input[placeholder="mcp.example.com"]')!.value).toBe('mcp.example.com'));
+		await vi.waitFor(() => expect(target.querySelector<HTMLInputElement>('input[placeholder="mcp.example.com"]')!.value).toBe(suggested));
 		expect(target.querySelector('textarea')!.value).toBe('https://claude.ai/api/mcp/auth_callback');
 		expect(target.querySelector('select')!.value).toBe('z1');
 	} finally { await unmount(instance); }
@@ -303,4 +303,40 @@ it('keeps an opened section open when the panel polls', async () => {
 		expect(api.request.mock.calls.length).toBeGreaterThan(calls);
 		expect(Array.from(target.querySelectorAll('details'), d => d.open)).toEqual([true, true]);
 	} finally { await unmount(instance); target.remove(); vi.useRealTimers(); }
+});
+
+it('disconnects after a confirmation, can keep going, and starts over when it is done', async () => {
+	const panel = {
+		form: {title:'Sample', teardownVersion:1, fields:[], modes:{token:'Scoped token'}}, registry:{},
+		hostname:'test.example', revision:'r1', status:'ready', message:'Original'
+	};
+	const removing = {...panel, revision:'r2', teardown:true, status:'review', message:'Delete 2 things', review:'a'.repeat(64), preview:['Delete · DNS record']};
+	const gone = {form:panel.form, registry:{}};
+	api.request.mockReset().mockResolvedValueOnce(panel).mockResolvedValueOnce(removing).mockResolvedValueOnce(removing).mockResolvedValue(gone);
+	const target = document.createElement('div');
+	const changed = vi.fn();
+	const instance = mount(PluginController, {target, props:{id:'org.example/test', changed}});
+	const base = '/settings/plugins/org.example/test/controller';
+	try {
+		click(target, 'Manage integration');
+		await vi.waitFor(() => expect(target.textContent).toContain('Original'));
+		click(target, 'Disconnect');
+		expect(api.request).toHaveBeenCalledTimes(1);
+		expect(target.textContent).toContain('approve it before anything is deleted');
+		click(target, 'Disconnect');
+		await vi.waitFor(() => expect(target.textContent).toContain('Delete · DNS record'));
+		expect(api.request).toHaveBeenLastCalledWith(base+'/teardown', expect.objectContaining({method:'POST'}));
+		expect(target.textContent).toContain('Keep connected');
+		expect(changed).not.toHaveBeenCalled();
+		// A save after that uses the new revision, for example to replace an expired credential.
+		click(target, 'Edit setup');
+		click(target, 'Save and publish');
+		await vi.waitFor(() => expect(api.request).toHaveBeenCalledTimes(3));
+		expect(JSON.parse(api.request.mock.lastCall![1].body).revision).toBe('r2');
+		await vi.waitFor(() => expect(Array.from(target.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Approve reviewed change')?.disabled).toBe(false));
+		click(target, 'Approve reviewed change');
+		await vi.waitFor(() => expect(target.textContent).toContain('No public hostname yet'));
+		await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce());
+		expect(target.textContent).not.toContain('Keep connected');
+	} finally { await unmount(instance); target.remove(); }
 });

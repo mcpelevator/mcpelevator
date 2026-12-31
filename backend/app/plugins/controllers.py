@@ -12,6 +12,7 @@ from app.account_setup.runtime import profile_key
 from app.config import get_settings
 from app.db import get_engine, repo
 from app.db.models import Server, ServerRuntime
+from app.plugins.managed import CONTROLLER_PREFIX
 from app.plugins.recipes import pin_key
 from app.registry import settings as runtime_settings
 from app.plugins.mount import ACTIVE, mounted_digest
@@ -25,7 +26,7 @@ from fastapi import HTTPException
 from sqlmodel import Session, select
 
 HOSTS = "controller.hostnames"
-PREFIX = "controller.installation:"
+PREFIX = CONTROLLER_PREFIX
 BOOT = uuid4().hex
 logger = logging.getLogger(__name__)
 
@@ -142,6 +143,7 @@ def public_status(row):
         "verified",
         "attempts",
         "revision",
+        "teardown",
     )
     return {
         **{key: row[key] for key in names if key in row},
@@ -248,6 +250,8 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
                 raise HTTPException(409, "Save setup first")
             return
         item, contribution = installed(session, identity)
+        if row.get("teardown") and draft_config is None:
+            action = "teardown"  # Until it finishes or an administrator resumes publishing.
         if row.get("digest") != item.digest:
             raise HTTPException(
                 409, "Review and save configuration for this package version"
@@ -276,7 +280,7 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
             and row.get("registry") == version
             and row.get("boot") == BOOT
         )
-        if action == "sync" and not probe:
+        if action in {"sync", "teardown"} and not probe:
             row.update(
                 routes={}, recipes={}, status="checking", registry=version, boot=BOOT
             )
@@ -347,6 +351,8 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
             raise ValueError("Undeclared follow-up")
         if outcome.outputs and "credentials.bind" not in item.package.requests:
             raise ValueError("Missing credentials grant")
+        if action == "teardown" and outcome.endpoints:
+            raise ValueError("Routes during teardown")
         routes = validated_routes(outcome, params["targets"], view)
         if outcome.exposure:
             if contribution.exposureReviewVersion != 1:
@@ -375,7 +381,7 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
                 if current.digest != item.digest or read(session, identity).get("revision") != revision:
                     return
             return {"choices": outcome.choices, "message": outcome.message, "status": outcome.status}
-        if params["action"] == "sync":
+        if params["action"] in {"sync", "teardown"}:
             row.update(
                 sealedState=sealed.seal(json.dumps(outcome.state)),
                 outputs={
@@ -430,7 +436,9 @@ async def run(identity, *, action="sync", approval="", force=False, draft_config
         current, _ = installed(session, identity)
         if current.digest != item.digest:
             return
-        store(session, identity, row)
+        # A finished teardown leaves nothing to track, so its credentials and records go too.
+        done = action == "teardown" and row["status"] == "ready"
+        store(session, identity, {} if done else row)
         if draft_config is not None:
             return {"choices": {}, "status": row["status"], "message": row["message"]}
     if action == "sync" and row["status"] == "ready" and outcome.followUp:
