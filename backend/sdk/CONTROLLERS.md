@@ -139,6 +139,25 @@ An independent package can add `oauth` to its controller declaration, add a matc
 
 Version 1 supports a registered public client with authorization code, S256 PKCE, fragment response mode and a renewable bearer token. Issuer and HTTPS endpoints come from the approved manifest. An administrator provides the client ID and chooses optional scopes from the declaration. Browser-initiated `POST oauth/start` takes `clientId`, `optionalScopes` and the saved configuration `revision`. Register the management origin plus `/settings/plugin-oauth` as the exact redirect URI. The callback submits `state`, `code` and optional `issuer` to the authenticated `POST oauth/finish`. A state is single-use, bound to the initiating administrator, installation, digest and revision, and expires after ten minutes. Starting again replaces an outstanding attempt.
 
+### Ship your own client
+
+Add an optional `client` so administrators connect with one button and never register anything:
+
+```json
+"client": {"id": "your-public-client-id", "redirect": "https://publisher.example/connect/"}
+```
+
+Use a public PKCE client. Its ID isn't a secret. `redirect` is one fixed HTTPS page that you host and register with the provider, because every gateway has a different address. The dashboard shows `label` as the main button, requests every optional scope so the person can decline them at the provider, and folds the secret field and own-client form under **Other ways to connect**. `POST oauth/start` without a `clientId` uses this client.
+
+The provider returns to your page with the answer in the URL fragment. `state` is `<random>.<address>`, where the address is the gateway's origin in unpadded base64url. The page must do four things:
+
+1. Accept only a bare HTTPS origin, or HTTP on loopback or a private network address.
+2. Show that address and wait for a click. Without that step, anyone could send a link that connects the victim's account to their own gateway.
+3. Go to `<address>/settings/plugin-oauth#` with `code`, `iss`, `error` and `state` cut back to the random part.
+4. Never send the fragment to a server.
+
+The PKCE verifier stays on the gateway, so the page can't redeem a code. `site/connect/cloudflare/` in the mcpelevator repository is a working page. Gateways that predate `client` reject the package.
+
 The host keeps the verifier server-side and the refresh grant encrypted at rest. Refresh runs under the installation lock before every worker action when the access token is near expiry. The host commits rotation before dispatch. The worker and administration API receive no refresh token. A rejected refresh blocks reconciliation until a fresh grant or explicit static credential is saved. A gateway restart preserves completed grants and drops pending consent. Disabling suspends refresh. On upgrade, review the new digest, save, and authorize a fresh grant. Forgetting a disabled installation erases the local grant. Provider-side revocation follows the provider's authorization management process.
 
 Controllers omitting this capability keep their previous worker payload and static bindings. Hosts that do not implement this declaration reject the package during installation. New authorization flows or changes to credential delivery require another binding version.

@@ -1,5 +1,7 @@
 """Authorization-code credentials for an approved controller. Refresh tokens stay in the host."""
 
+import base64
+import ipaddress
 import json
 import secrets
 import time
@@ -15,6 +17,9 @@ from app.auth.principal import Principal
 from app.plugins.controller_contract import OAuthBinding
 
 CALLBACK = "/settings/plugin-oauth"
+# Keep in step with site/connect/cloudflare/relay.js.
+PRIVATE = [ipaddress.ip_network(n) for n in
+           ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7")]
 
 
 class ReconnectRequired(Exception):
@@ -33,19 +38,39 @@ class Pending:
     expires: float
 
 
+def private_address(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(address in network for network in PRIVATE)
+
+
 def begin(profile, origin, client_id, optional, actor, row):
+    built_in = profile.client if client_id is None else None
+    if client_id is None and not built_in:
+        raise HTTPException(422, "Enter an OAuth client ID")
     url = urlsplit(origin)
-    if (url.scheme != "https" and not (url.scheme == "http" and url.hostname in
-            {"localhost", "127.0.0.1", "::1"})) or not url.hostname or url.username is not None or (
-            url.password is not None or url.path or url.query or url.fragment or chr(92) in origin):
-        raise HTTPException(422, "Open the dashboard over HTTPS or loopback to connect")
+    # The publisher's page can return to a gateway on the local network. A provider
+    # only registers HTTPS or loopback callbacks, so an own client stays limited to those.
+    plain = url.hostname in {"localhost", "127.0.0.1", "::1"} or (built_in and private_address(url.hostname or ""))
+    if (url.scheme != "https" and not (url.scheme == "http" and plain)) or not url.hostname or (
+            url.username is not None or url.password is not None or url.path or url.query
+            or url.fragment or chr(92) in origin):
+        raise HTTPException(422, "Open the dashboard over HTTPS, loopback or a private network address to connect"
+                            if built_in else "Open the dashboard over HTTPS or loopback to connect")
     if not set(optional) <= set(profile.optionalScopes):
         raise HTTPException(422, "Unknown optional OAuth scope")
-    flow = Pending(secrets.token_urlsafe(32), secrets.token_urlsafe(48), client_id,
-                   origin + CALLBACK, actor, row["revision"], row["digest"], time.monotonic() + 600)
+    flow = Pending(secrets.token_urlsafe(32), secrets.token_urlsafe(48), built_in.id if built_in else client_id,
+                   built_in.redirect if built_in else origin + CALLBACK, actor, row["revision"], row["digest"],
+                   time.monotonic() + 600)
+    state = flow.state
+    if built_in:
+        # Tells the page where to return. It strips this and passes on the random part.
+        state += "." + base64.urlsafe_b64encode(origin.encode()).decode().rstrip("=")
     query = urlencode({
-        "client_id": client_id, "redirect_uri": flow.redirect, "response_type": "code",
-        "response_mode": "fragment", "state": flow.state,
+        "client_id": flow.client_id, "redirect_uri": flow.redirect, "response_type": "code",
+        "response_mode": "fragment", "state": state,
         "code_challenge_method": "S256", "code_challenge": pkce_challenge(flow.verifier),
         "scope": " ".join(dict.fromkeys([*profile.scopes, *optional])),
     })

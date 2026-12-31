@@ -5,13 +5,13 @@ import { request } from '#lib/api.js';
 const pendingKey = 'mcpelevator:plugin-oauth';
 export const callbackPath = '/settings/plugin-oauth';
 
-export async function connectAccount(id: string, revision: string, clientId: string, optionalScopes: string[]) {
+export async function connectAccount(id: string, revision: string, clientId: string, optionalScopes: string[], builtIn?: {redirect: string}) {
 	const result = await request<{url: string; state: string}>('/settings/plugins/' + id + '/controller/oauth/start', {
 		method: 'POST', headers: {'Content-Type': 'application/json'},
-		body: JSON.stringify({revision, clientId, optionalScopes})
+		body: JSON.stringify({revision, optionalScopes, ...(builtIn ? {} : {clientId})})
 	});
 	const redirect = new URL(result.url).searchParams.get('redirect_uri');
-	if (redirect !== window.location.origin + callbackPath) {
+	if (redirect !== (builtIn?.redirect ?? window.location.origin + callbackPath)) {
 		throw new Error('Open the management dashboard at the registered callback origin.');
 	}
 	sessionStorage.setItem(pendingKey, JSON.stringify({ id, state: result.state }));
