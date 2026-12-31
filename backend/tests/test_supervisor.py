@@ -38,18 +38,38 @@ def test_tool_summary_records_output_schema_presence():
     )
     without_schema = Tool(name="bare", inputSchema={"type": "object"})
 
-    assert tool_summary(with_schema) == {
+    summary = tool_summary(with_schema)
+    assert len(summary.pop("digest")) == 64
+    assert summary == {
         "name": "structured",
         "description": "d",
         "input_schema": {"type": "object"},
         "has_output_schema": True,
     }
-    assert tool_summary(without_schema) == {
+    summary = tool_summary(without_schema)
+    assert len(summary.pop("digest")) == 64
+    assert summary == {
         "name": "bare",
         "description": "",
         "input_schema": {"type": "object"},
         "has_output_schema": False,
     }
+
+
+def test_tool_summary_digest_covers_what_the_summary_leaves_out():
+    """Plugins learn from it that a tool's listing changed (controllers.with_tools)."""
+    def digest(**changes):
+        return tool_summary(Tool(**{
+            "name": "t", "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object", "properties": {"x": {"type": "string"}}}, **changes,
+        }))["digest"]
+
+    assert digest() == digest(outputSchema={"properties": {"x": {"type": "string"}}, "type": "object"})
+    # _meta can differ between probes of the same tool.
+    assert digest() == digest(_meta={"probe": 2})
+    assert digest() != digest(outputSchema={"type": "object", "properties": {"x": {"type": "integer"}}})
+    assert digest() != digest(title="Tool")
+    assert digest() != digest(annotations={"readOnlyHint": True})
 
 
 def _fake_unit(server) -> SimpleNamespace:

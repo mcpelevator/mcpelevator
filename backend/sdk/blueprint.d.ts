@@ -197,10 +197,11 @@ export interface ControllerOAuthBinding {
 }
 
 export interface ControllerRequest {
-  action: 'discover' | 'preview' | 'sync';
+  /** 'published' only reaches a controller that declares followUpVersion: 1. */
+  action: 'discover' | 'preview' | 'sync' | 'published';
   hostname: string;
   config: Record<string, string>;
-  registry: Record<string, {name: string; path: string; generation: string; membership?: string}>;
+  registry: Record<string, {name: string; path: string; generation: string; membership?: string; tools?: string}>;
   targets: Record<string, string>;
   state: Record<string, unknown>;
   credentials: Record<string, string>;
@@ -235,4 +236,6 @@ export interface ControllerOutcome {
   outputs?: Record<string, string>;
   /** Paths a review would leave without provider sign-in. Needs exposureReviewVersion: 1. */
   exposure?: string[];
+  /** Ask for one 'published' call once these routes are open. Needs followUpVersion: 1. */
+  followUp?: boolean;
 }

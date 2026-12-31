@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import wait_for_unit
 from fastmcp import Client
+from mcp.types import Tool
 
 from app.bridge.host import UPSTREAM_META_KEY
 from app.db.models import Server
@@ -430,23 +431,22 @@ def test_attach_stderr_on_error_lands_in_payload_only_when_on(tmp_path):
 def test_tool_summary_lifts_the_upstream_name_out_of_meta():
     """A renamed tool's cached entry carries `upstream_name` so the UI has a stable
     identity for it; an un-renamed tool carries none (its `name` IS the upstream name)."""
-    renamed = SimpleNamespace(
+    renamed = Tool(
         name="run_report",
         description="Runs it.",
-        input_schema={},
-        output_schema=None,
-        meta={UPSTREAM_META_KEY: {"name": "do_thing"}},
+        inputSchema={},
+        _meta={UPSTREAM_META_KEY: {"name": "do_thing"}},
     )
-    plain = SimpleNamespace(
-        name="echo", description="", input_schema={}, output_schema=None, meta=None
+    plain = Tool(
+        name="echo", description="", inputSchema={}, _meta=None
     )
 
     assert tool_summary(renamed)["upstream_name"] == "do_thing"
     assert "upstream_name" not in tool_summary(plain)
     # A malformed marker (a foreign server setting the same key) is ignored, not trusted.
-    bogus = SimpleNamespace(
-        name="x", description="", input_schema={}, output_schema=None,
-        meta={UPSTREAM_META_KEY: "not-an-object"},
+    bogus = Tool(
+        name="x", description="", inputSchema={},
+        _meta={UPSTREAM_META_KEY: "not-an-object"},
     )
     assert "upstream_name" not in tool_summary(bogus)
 

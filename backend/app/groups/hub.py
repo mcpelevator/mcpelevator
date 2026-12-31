@@ -267,7 +267,7 @@ class _Instance:
 _WAKE_POLL_S = 0.05
 
 
-def _mountable(row: tuple[bool, str] | None, default: str) -> bool:
+def mountable(row: tuple[bool, str] | None, default: str) -> bool:
     """Whether a member with ``(mcp_http, auth_provider)`` belongs in a group's bundle
     when the instance's default provider is ``default``."""
     if row is None:
@@ -448,7 +448,7 @@ class GroupHub:
                         sid in running_ids or sid in personal or sid in policed
                         or sid not in enabled
                         or not (is_idle(sid) or sid in self._waking)
-                        or not _mountable(servers.get(sid), default)
+                        or not mountable(servers.get(sid), default)
                     ):
                         continue
                     tools = cached.get(sid) or self._listed.get(sid, ())
@@ -459,7 +459,7 @@ class GroupHub:
                 for server_id, slug, host, port in running:
                     if server_id not in members:
                         continue
-                    if not _mountable(servers.get(server_id), default):
+                    if not mountable(servers.get(server_id), default):
                         continue
                     # The entry carries the server ID, so the topology key below
                     # does too. Ports are runtime, not identity, and the allocator

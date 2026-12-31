@@ -74,6 +74,8 @@ class Controller(Model):
     # Lets a review name public paths it would leave without the provider's own
     # sign-in. The host then requires an explicit acknowledgement to approve it.
     exposureReviewVersion: Literal[1] | None = None
+    # Lets a ready result ask for one more call once its routes are open.
+    followUpVersion: Literal[1] | None = None
     interval: int = Field(default=60, ge=15, le=3600)
 
     @model_validator(mode="after")
@@ -161,9 +163,12 @@ class Outcome(Model):
     choices: dict[Key, dict[str, Short]] = Field(default_factory=dict)
     outputs: dict[Key, str] = Field(default_factory=dict, max_length=4)
     exposure: list[Path] = Field(default_factory=list, max_length=512)
+    followUp: bool = False
 
     @model_validator(mode="after")
-    def exposure_needs_review(self):
+    def fields_match_status(self):
         if self.exposure and (self.status != "review" or not self.review):
             raise ValueError("Exposure is only reported on a review")
+        if self.followUp and self.status != "ready":
+            raise ValueError("A follow-up needs published routes")
         return self
