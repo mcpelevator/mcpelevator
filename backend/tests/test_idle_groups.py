@@ -17,6 +17,7 @@ from conftest import LOOPBACK, mint_token
 from app.db import get_engine, init_db, repo
 from app.db.models import Server, Token, User
 from app.groups import registry
+from app.groups.hub import GroupHub
 from app.main import app
 from app.registry import service
 from app.registry import settings as runtime_settings
@@ -96,14 +97,19 @@ def test_an_idle_timeout_on_a_group_member_needs_no_warning():
         assert detail["groups"] == ["all"]
 
 
-def test_list_groups_reports_an_idle_member_as_served():
+def test_list_groups_reports_an_idle_member_as_served(monkeypatch):
+    # Stubbed before the app starts: clearing on_converged later can't stop a sync the
+    # boot pass is already in, and that sync would wipe the entry planted below.
+    async def no_sync(self, supervisor):
+        pass
+
+    monkeypatch.setattr(GroupHub, "sync", no_sync)
     with Session(get_engine()) as session:
         idle = _server(session, "Gone Idle", enabled=True, idle_timeout_s=30)
         off = _server(session, "Disabled", enabled=False)
     _groups({"team": [idle, off]})
     with TestClient(app) as client:
         hub = client.app.state.groups
-        client.app.state.supervisor.on_converged = None
         hub._sleeping["team"] = {"gone-idle": idle}
         try:
             [group] = client.get("/api/groups", headers=LOOPBACK).json()
