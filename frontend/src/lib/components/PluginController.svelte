@@ -206,6 +206,8 @@
 				panel = await request<Panel>(base+'/'+action, {method:'POST', headers:{'Content-Type':'application/json'},
 					body:JSON.stringify(action !== 'approve' ? {} : panel?.exposure?.length
 						? {approval:acknowledged, acknowledge:understood} : {approval:panel?.review})});
+				// Both of these save the setup under a new revision.
+				if (action === 'teardown' || action === 'resume') revision = panel.revision ?? '';
 				// Disconnecting can finish in this one call.
 				if (!panel.revision) await refresh(true);
 			}

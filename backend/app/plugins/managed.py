@@ -197,6 +197,9 @@ def uninstall_mounted(session, principal, identity, digest, servers):
     if identity in state(session):
         raise HTTPException(409, "This package is managed by the gateway")
     check_removable(session, identity, servers)
+    # The role can change while this waits for the locks, and deleting a file can't be rolled back.
+    if not admin_now(session, principal):
+        raise HTTPException(403, "Admin role required")
     try:
         (mount() / (identity + ".json")).unlink()
     except OSError:

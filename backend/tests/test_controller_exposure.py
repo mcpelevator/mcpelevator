@@ -203,6 +203,13 @@ def test_a_failed_file_removal_keeps_the_package_approved(tmp_path, monkeypatch)
     with client:
         row, = client.get("/api/settings/plugins").json()
         with monkeypatch.context() as patch:
+            # Someone demoted while the request waited can't delete the file.
+            patch.setattr("app.plugins.managed.admin_now", lambda *_: False)
+            demoted = client.delete("/api/settings/plugins/org.example/inventory/mounted",
+                                    params={"digest": row["digest"]})
+            assert demoted.status_code == 403
+            assert (tmp_path / "plugins" / "org.example" / "inventory.json").exists()
+        with monkeypatch.context() as patch:
             patch.setattr(Path, "unlink", read_only)
             refused = client.delete("/api/settings/plugins/org.example/inventory/mounted",
                                     params={"digest": row["digest"]})

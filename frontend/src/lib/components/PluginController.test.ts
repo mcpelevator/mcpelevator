@@ -310,9 +310,9 @@ it('disconnects after a confirmation, can keep going, and starts over when it is
 		form: {title:'Sample', teardownVersion:1, fields:[], modes:{token:'Scoped token'}}, registry:{},
 		hostname:'test.example', revision:'r1', status:'ready', message:'Original'
 	};
-	const removing = {...panel, teardown:true, status:'review', message:'Delete 2 things', review:'a'.repeat(64), preview:['Delete · DNS record']};
+	const removing = {...panel, revision:'r2', teardown:true, status:'review', message:'Delete 2 things', review:'a'.repeat(64), preview:['Delete · DNS record']};
 	const gone = {form:panel.form, registry:{}};
-	api.request.mockReset().mockResolvedValueOnce(panel).mockResolvedValueOnce(removing).mockResolvedValue(gone);
+	api.request.mockReset().mockResolvedValueOnce(panel).mockResolvedValueOnce(removing).mockResolvedValueOnce(removing).mockResolvedValue(gone);
 	const target = document.createElement('div');
 	const changed = vi.fn();
 	const instance = mount(PluginController, {target, props:{id:'org.example/test', changed}});
@@ -328,6 +328,12 @@ it('disconnects after a confirmation, can keep going, and starts over when it is
 		expect(api.request).toHaveBeenLastCalledWith(base+'/teardown', expect.objectContaining({method:'POST'}));
 		expect(target.textContent).toContain('Keep connected');
 		expect(changed).not.toHaveBeenCalled();
+		// A save after that uses the new revision, for example to replace an expired credential.
+		click(target, 'Edit setup');
+		click(target, 'Save and publish');
+		await vi.waitFor(() => expect(api.request).toHaveBeenCalledTimes(3));
+		expect(JSON.parse(api.request.mock.lastCall![1].body).revision).toBe('r2');
+		await vi.waitFor(() => expect(Array.from(target.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Approve reviewed change')?.disabled).toBe(false));
 		click(target, 'Approve reviewed change');
 		await vi.waitFor(() => expect(target.textContent).toContain('No public hostname yet'));
 		await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce());
