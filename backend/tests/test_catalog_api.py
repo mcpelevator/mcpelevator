@@ -283,18 +283,20 @@ def test_official_install_review_warns_for_exact_deprecated_version(monkeypatch,
 @pytest.mark.parametrize(
     ("message", "expected"),
     [
-        (" Superseded by 2.0.0. ", "The publisher says: Superseded by 2.0.0."),
+        (" Superseded by 2.0.0. ", "Registry status message: Superseded by 2.0.0."),
+        ("Deprecated by registry moderation.", "Registry status message: Deprecated by registry moderation."),
         (None, "Review the version history"),
         ("  ", "Review the version history"),
         ({"text": "malformed"}, "Review the version history"),
     ],
 )
-def test_official_deprecated_note_carries_the_publishers_reason(message, expected):
+def test_official_deprecated_note_carries_the_registry_reason(message, expected):
     entry = _reg("io.example/moved", version="1.0.0", status="deprecated")
     entry["_meta"]["io.modelcontextprotocol.registry/official"]["statusMessage"] = message
     (note,) = official.to_detail(entry)["notes"]
     assert note.startswith("Version 1.0.0 is deprecated in the registry. ")
     assert expected in note
+    assert "The publisher says:" not in note
 
 
 _OCI_DETAIL = {
