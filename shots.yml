@@ -14,10 +14,26 @@
   wait_for: document.querySelector('#first-client-title') && document.querySelector('[aria-current="step"] a[href="/add"]')
 
 # Dashboard — fleet overview and live server rows.
+# The seeded instance looks upgraded, so the console opens its one-time announcement
+# once the shell summary loads. Closing it here is remembered in localStorage, which
+# the later :8080 shots share, so keep this one first among them.
 - output: docs/screenshots/servers.png
   url: http://localhost:8080/
   width: 1440
+  javascript: |
+    (async () => {
+      for (let i = 0; i < 100; i++) {
+        // This text renders in the same update that opens the announcement.
+        if (document.querySelector('[aria-label="Authentication posture"]')?.textContent.includes('off-host')) {
+          document.querySelector('dialog[open]')?.close();
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      throw new Error('Shell summary did not load');
+    })()
   wait_for: |
+    !document.querySelector('dialog[open]') &&
     document.querySelector('table[aria-label="Servers"] tbody')?.innerText.includes('HF.co') &&
     !Array.from(document.querySelectorAll('tr.server-row')).some(row => row.innerText.includes('Starting')) &&
     document.querySelector('#overview-calls')?.parentElement.querySelector('table') &&
