@@ -403,8 +403,8 @@ h3 { font-size: 16px; font-weight: 600; letter-spacing: -.01em; margin: 0 0 8px;
 .shot-panel p { margin: 0; color: var(--ink-muted); font-size: 14px; }
 .shot-route { display: block; margin-bottom: 2px; color: var(--ink); font: 500 13px var(--mono); }
 .full-size { color: var(--accent-deep); font-size: 14px; font-weight: 500; text-underline-offset: 3px; white-space: nowrap; }
-.shot-panel img { width: 100%; height: auto; border: 1px solid var(--line-strong); border-radius: var(--r-card); }
-.shot-panel img.phone-shot { max-width: 390px; }
+.shot-panel img { box-sizing: content-box; width: calc(100% - 2px); height: auto; object-fit: contain; border: 1px solid var(--line-strong); border-radius: var(--r-card); }
+.shot-panel img.phone-shot { max-width: 388px; }
 /* security */
 .sec-grid { display: grid; gap: 12px; }
 @media (min-width: 820px) { .sec-grid { grid-template-columns: repeat(2, 1fr); } }
@@ -1312,11 +1312,19 @@ for (const group of $$('.shot-group')) {
 }
 shotPicker.addEventListener('change', () => document.getElementById(shotPicker.value).click());
 
+// Kept in sync with the PNG headers when Pages is assembled.
+const SHOT_SIZES = {"server-detail":[2880,2200],"servers-dark":[2880,2200],"servers-mobile":[780,4156],"add-server":[2880,3152],"catalog-browse":[2880,2300],"catalog-search":[2880,2300],"groups":[2880,1804],"tokens":[2880,1748],"users":[2880,1748],"sso":[2880,4530],"usage":[2880,3392],"activity":[2880,2574],"settings":[2880,2118],"instance-server-auth":[2880,2114],"instance-runtime":[2880,2094],"settings-plugins":[2880,1748]};
+
 function showShot(tab) {
   const { shot, cap, path, alt } = tab.dataset;
   const src = 'screenshots/' + shot + '.png';
   const img = $('#shot-img');
+  const [width, height] = SHOT_SIZES[shot];
   img.alt = alt;
+  // An auto ratio can use the previous image's natural size while the new one downloads.
+  img.width = width;
+  img.height = height;
+  img.style.aspectRatio = width + ' / ' + height;
   img.src = src;
   img.classList.toggle('phone-shot', shot === 'servers-mobile');
   $('#shot-full').href = src;
